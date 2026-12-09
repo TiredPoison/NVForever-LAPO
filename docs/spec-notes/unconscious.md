@@ -251,6 +251,16 @@ on screen).
   gets up changes nothing; once the knockout is over its next measurement decides.
   Other actors' detections of the body are kept. The player, only ever knocked down or
   paralysed, keeps its own detections [design].
+- An actor unconscious by SetUnconscious takes no combat target (StartCombat and an
+  ambush are refused, as for SetRestrained 1, §1) and makes no attack and no weapon use
+  (`Game::is_set_unconscious`, asked by the engine's `npc_combat` and `use_weapon`)
+  until SetUnconscious 0, when it fights again (#7048) [documented: "will not use AI
+  behavior", §5.1]. A knockout does not refuse StartCombat (the order is recorded, as
+  one given before the knockout is); its body lies as the engine's `Dying` and makes no attack anyway [design].
+  Whether SetUnconscious 1 also ends a fight already going on (IsInCombat) is not
+  captured: it is left as it is [open]. Meanwhile the engine does not show that fight on
+  it: its weapon is neither drawn nor holstered, its head and body do not turn to its
+  target and no idle is broken off for it (alert.rs, residents.rs, idles.rs) [design].
 - Crime witnesses, aggression (`aggro.rs`) and the AI's movement (`fnv-ai` carry.rs)
   treat a knocked-out actor as they treat SetUnconscious's.
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the

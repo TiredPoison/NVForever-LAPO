@@ -59,3 +59,40 @@ fn setunconscious_sets_lifestate_3_and_keeps_knocked_state_zero() {
     assert_eq!(q(&mut g, "SetFunctionValue (SleeperRef.GetKnockedState)"), XVal::Num(0.0));
     assert_eq!(q(&mut g, "SetFunctionValue (SleeperRef.GetLifeState)"), XVal::Num(0.0));
 }
+
+/// #7048: an actor set unconscious takes no combat target (StartCombat leaves IsInCombat
+/// 0, as SetRestrained 1 does) and the engine's fight and weapon-use loops hold its
+/// attacks (`Game::is_set_unconscious`); after SetUnconscious 0 it fights again.
+#[test]
+fn setunconscious_blocks_startcombat_and_attacks_until_cleared() {
+    let (data, forms, refs) = game_fixture();
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let sleeper = fnv_sim::FormId(NPC_REF);
+
+    assert!(!g.is_set_unconscious(sleeper));
+    q(&mut g, "SleeperRef.SetUnconscious 1");
+    assert!(g.is_set_unconscious(sleeper), "its attacks are held");
+    q(&mut g, "SleeperRef.StartCombat Player");
+    assert_eq!(q(&mut g, "SetFunctionValue (SleeperRef.IsInCombat)"), XVal::Num(0.0));
+
+    q(&mut g, "SleeperRef.SetUnconscious 0");
+    assert!(!g.is_set_unconscious(sleeper), "its attacks are free again");
+    q(&mut g, "SleeperRef.StartCombat Player");
+    assert_eq!(q(&mut g, "SetFunctionValue (SleeperRef.IsInCombat)"), XVal::Num(1.0));
+}
+
+/// #7048, #5555: a knockout alone does not refuse StartCombat (only SetUnconscious's flag
+/// does); an essential knockout still clears the fight it was in.
+#[test]
+fn a_knockout_alone_does_not_refuse_startcombat() {
+    let (data, forms, refs) = game_fixture();
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let sleeper = fnv_sim::FormId(NPC_REF);
+
+    assert!(g.knock_out(sleeper, crate::unconscious::Cause::Fatigue, None));
+    assert!(g.is_out_cold(sleeper) && !g.is_set_unconscious(sleeper));
+    q(&mut g, "SleeperRef.StartCombat Player");
+    assert!(g.awareness.forced.contains(&(sleeper, fnv_sim::FormId::PLAYER_REF)), "the order is recorded");
+}

@@ -1241,7 +1241,9 @@ pub fn drive(
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.holds && !c.play.ended()) {
             let why = if holds.breaking.contains(&v.0) {
                 Some("to walk")
-            } else if game.awareness.state(FormId(v.0)).in_combat() {
+            } else if game.awareness.state(FormId(v.0)).in_combat() && !game.is_set_unconscious(FormId(v.0)) {
+                // Not one set unconscious, which keeps a fight it was in but takes no
+                // part in it (#7048).
                 Some("for combat")
             } else {
                 None

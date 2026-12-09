@@ -1919,8 +1919,10 @@ pub(crate) fn fight(
             let id = rig.reference;
             let me = FormId(id);
             let Some(&(feet, eyes, scale)) = places.get(&id) else { continue };
-            // ToggleActorsAI or SetActorsAI 0: it does not fight.
-            if g.ai_off(me) {
+            // ToggleActorsAI or SetActorsAI 0: it does not fight. Nor does an actor set
+            // unconscious by a script, which lies no body down, so `places` keeps it
+            // (a knockout's `Dying` body is left out there) (#7048).
+            if g.ai_off(me) || g.is_set_unconscious(me) {
                 continue;
             }
             // A weapon use being carried out fires instead (`use_weapon`), while the

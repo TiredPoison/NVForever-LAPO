@@ -3663,7 +3663,10 @@ impl Core {
         for r in self.list.iter().filter(|r| !r.creature) {
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             let tactics = &game.awareness.tactics;
-            if tactics.flights.contains_key(&r.actor) {
+            // Nor while set unconscious: a fight it was in is kept, but it makes no attack
+            // and no weapon use (`npc_combat`, `use_weapon`), so it does not turn to their
+            // target either (#7048). A knockout lies as a ragdoll and is not turned.
+            if tactics.flights.contains_key(&r.actor) || game.is_set_unconscious(r.actor) {
                 continue;
             }
             let aw = game.awareness.get(r.actor).filter(|x| x.state == fnv_game::awareness::State::Combat);

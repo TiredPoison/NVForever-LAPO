@@ -1899,6 +1899,12 @@ impl Game<'_> {
         // (`Game::is_fixture`, `Game::combat_disabled`, issue #2431; SetRestrained 1
         // blocked StartCombat Player with IsInCombat=0, GetLifeState=5 [observed:
         // 2026-11-25, FNV 1.4.0.525, w6d8_09_set_restrained_lifestate_and_combat]).
+        // Nor does an actor set unconscious by a script (`Game::is_set_unconscious`,
+        // #7048). Only SetUnconscious's flag, not a knockout: a StartCombat given while an
+        // actor lies knocked down or gets up (the fake-death thugs clear SetUnconscious
+        // and rise for up to `GETUP_MAX`) is still recorded as an order, as one given
+        // before the knockout is, and an essential knockout clears its own fight
+        // (`clear_essential_knockout_combat`, #5555) [design].
         if actor == FormId::PLAYER_REF
             || actor == target
             || self.is_dead(actor)
@@ -1906,6 +1912,7 @@ impl Game<'_> {
             || self.is_fixture(actor)
             || self.combat_disabled(actor)
             || self.extra.get(&actor).is_some_and(|e| e.restrained)
+            || self.is_set_unconscious(actor)
         {
             return false;
         }

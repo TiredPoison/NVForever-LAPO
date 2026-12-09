@@ -7,7 +7,8 @@
 //! - **When it fires**: with its weapon drawn (`alert.rs` draws it for a weapon use),
 //!   facing its target (a gun within [`shot_facing`], a blow within [`USE_FACING`]), not restrained (SetRestrained
 //!   "blocks weapon use from Use Weapon packages and UseWeapon" [documented: catalogue
-//!   notes on SetRestrained]), its target where the use wants it (the function's last
+//!   notes on SetRestrained]), not set unconscious (`Game::is_set_unconscious`, #7048),
+//!   its target where the use wants it (the function's last
 //!   argument, within `fnv_game::use_weapon::TARGET_HERE_RADIUS`), and, with Hold Fire
 //!   When Blocked, nobody else standing in its line of fire (`combat_tactics`) [design:
 //!   what "blocked" covers is not documented; walls are not looked at]. Between volleys
@@ -499,7 +500,9 @@ pub(crate) fn shoot(
         for (_, rig, global, _, hold, _, _) in &actors {
             let id = rig.reference;
             let me = FormId(id);
-            if g.ai_off(me) {
+            // Set unconscious by a script: no weapon use, as a knockout's `Dying` body is
+            // left out of `places` (#7048).
+            if g.ai_off(me) || g.is_set_unconscious(me) {
                 continue;
             }
             let Some(&(feet, eyes)) = places.get(&id) else { continue };

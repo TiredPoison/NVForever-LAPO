@@ -24,6 +24,12 @@
 //!   one put there by something else (a conversation, a script's Look).
 //! - **Body**: actors the AI moves (`--npc-packages`) turn and search there
 //!   (`fnv_ai::alert`); the others stand where they are and only turn their heads.
+//! - **Set unconscious** (SetUnconscious 1, `Game::is_set_unconscious`): an actor
+//!   already in a combat state when it was set keeps that state (whether the original
+//!   ends it is not captured, unconscious.md §3), but neither draws nor holsters its
+//!   weapon and turns its head to nothing until SetUnconscious 0, as it makes no attack
+//!   (#7048) [design; documented: "will not use AI behavior", GECK wiki SetUnconscious].
+//!   A knockout needs no such check: its body lies as a ragdoll.
 
 use crate::actors::ActorWorld;
 use crate::head_look::{LookAt, LookOverride};
@@ -72,12 +78,13 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
         // every frame on a guest and they fought empty-handed (Beyond the Beef,
         // 2026-12-01 [observed]).
         let hold = hold.filter(|_| !remote && !puppet);
+        let unconscious = game.is_set_unconscious(id);
         if let Some(mut hold) = hold {
             let fighting = game.awareness.state(id).in_combat();
             let unequipped = !fighting && game.package_has(id, flags::WEAPONS_UNEQUIPPED);
             let fleeing = fighting && game.awareness.tactics.flights.contains_key(&id);
             let want = game.wants_weapon_out(id) || (drawn_by_default && !unequipped && !fleeing);
-            if hold.test.is_none() && hold.drawn != want {
+            if hold.test.is_none() && moves_weapon(hold.drawn, want, unconscious) {
                 hold.drawn = want;
                 let why = if fleeing {
                     " (it flees)"
@@ -109,7 +116,7 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
             }
         }
         let aware = game.awareness.get(id);
-        let look = aware.and_then(|a| match a.state {
+        let look = aware.and_then(|a| match shown_state(a.state, unconscious) {
             State::Combat => a.combat_target().map(|(t, _)| if t == FormId::PLAYER_REF { LookAt::Player } else { LookAt::Actor(t.0) }),
             State::Alert | State::Lost => a.search_alarm().map(|x| LookAt::Point([x.at[0], x.at[1], x.at[2] + EYE_HEIGHT * CHEST])),
             State::Normal => None,
@@ -134,6 +141,44 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
                 commands.entity(e).remove::<AlertLook>();
             }
             None => {}
+        }
+    }
+}
+
+/// Whether an actor's weapon is drawn or holstered now: when it is not as `want`s, unless
+/// the actor is set unconscious (`unconscious`), which leaves it as it is (#7048).
+fn moves_weapon(drawn: bool, want: bool, unconscious: bool) -> bool {
+    drawn != want && !unconscious
+}
+
+/// The state an actor's head looks by: its own, Normal (no look) while it is set
+/// unconscious, though a fight it was in is kept (#7048).
+fn shown_state(state: State, unconscious: bool) -> State {
+    if unconscious {
+        State::Normal
+    } else {
+        state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{moves_weapon, shown_state};
+    use fnv_game::awareness::State;
+
+    /// #7048 follow-up: a fighter set unconscious keeps its Combat state, but its weapon
+    /// stays as it is and its head turns to nothing; after SetUnconscious 0 it draws and
+    /// looks at its target again.
+    #[test]
+    fn an_actor_set_unconscious_neither_draws_nor_looks() {
+        assert!(moves_weapon(false, true, false), "a fighter draws");
+        assert!(moves_weapon(true, false, false), "and holsters");
+        assert!(!moves_weapon(false, true, true), "set unconscious: not drawn");
+        assert!(!moves_weapon(true, false, true), "nor holstered");
+        assert!(!moves_weapon(true, true, false));
+        for state in [State::Normal, State::Alert, State::Combat, State::Lost] {
+            assert_eq!(shown_state(state, false), state);
+            assert_eq!(shown_state(state, true), State::Normal, "{state:?}");
         }
     }
 }

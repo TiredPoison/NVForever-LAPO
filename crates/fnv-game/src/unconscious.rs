@@ -229,6 +229,15 @@ impl Game<'_> {
         self.extra.get(&r).is_some_and(|e| e.out_cold())
     }
 
+    /// Set unconscious by a script (SetUnconscious 1): "Actors that are unconscious will
+    /// not use AI behavior" [documented: GECK wiki SetUnconscious], so it takes no combat
+    /// target and makes no attack of its own, in a fight or a weapon use, until
+    /// SetUnconscious 0 (#7048). The engine's attack loops ask this; a knockout needs no
+    /// such check there, its body lying as `Dying`, which they skip.
+    pub fn is_set_unconscious(&self, r: FormId) -> bool {
+        self.extra.get(&r).is_some_and(|e| e.unconscious)
+    }
+
     /// Knock `r` out for `cause` (see the module notes). A stronger cause replaces the
     /// one it lies with (essential over fatigue over a knockdown; its time starts again);
     /// otherwise one already lying stays as it is. Returns whether it went down now.
