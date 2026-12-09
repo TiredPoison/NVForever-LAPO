@@ -99,12 +99,12 @@ pub struct Rules {
     pub damage_to_weapon_value: f32,
     /// The share of a hit's damage the armour struck loses as health points.
     pub damage_to_armor_percentage: f32,
-    // Power attacks (crate::melee): the damage multiplier of a power attack standing,
-    // moving forward, back and to a side [hypothesis: the setting names].
-    pub power_attack_stand: f32,
-    pub power_attack_forward: f32,
-    pub power_attack_back: f32,
-    pub power_attack_side: f32,
+    /// Power attacks (crate::melee): `fDamagePowerAttackBonus`, the damage multiplier of a
+    /// power attack in every direction [documented: GECK wiki Complete List of GameSettings,
+    /// default 2.0; hypothesis: one multiplier for all directions, the directional
+    /// `fDamagePowerAttack…Bonus` settings being listed unused (GECK wiki Unused Game
+    /// Settings)] (#7064).
+    pub power_attack_bonus: f32,
     // Movement
     /// The share of their speed an actor loses running with a two-handed weapon drawn
     /// (`fMove2HBigPenalty`, 0.1 in FalloutNV.esm [observed]) [hypothesis: the setting's
@@ -129,8 +129,9 @@ pub struct Rules {
 /// Formula, Critical Hit Chance Formula, Gun Spread Formula (New Vegas), Explosion
 /// Knockdown Formula, Melee Knockback Formula, Gun Shell Settings, Armor (owner exports
 /// 2026-10-09). `fAVDUnarmedDamage*` have no default on the page; the masters set them.
-/// `fDamageToWeaponValue`, `fDamageToArmorPercentage` and the `fDamagePowerAttack…Bonus`
-/// settings have no page: their defaults are FalloutNV.esm's values [observed].
+/// `fDamageToWeaponValue` and `fDamageToArmorPercentage` have no page: their defaults are
+/// FalloutNV.esm's values [observed]. `fDamagePowerAttackBonus`'s is the GECK wiki
+/// Complete List of GameSettings' [documented].
 const SETTINGS: &[(&str, f32)] = &[
     ("fDamageWeaponMult", 1.0),
     ("fDamageSkillBase", 0.5),
@@ -180,10 +181,7 @@ const SETTINGS: &[(&str, f32)] = &[
     ("fGunShellLifetime", 5.0),
     ("fDamageToWeaponValue", 0.2),
     ("fDamageToArmorPercentage", 0.35),
-    ("fDamagePowerAttackStandBonus", 3.0),
-    ("fDamagePowerAttackForwardBonus", 2.0),
-    ("fDamagePowerAttackBackBonus", 2.0),
-    ("fDamagePowerAttackSideBonus", 2.0),
+    ("fDamagePowerAttackBonus", 2.0),
     ("fMove2HBigPenalty", 0.1),
     // VATS mode's AP (docs/design/vats-mode.md §7): no wiki defaults; FalloutNV.esm's
     // values [observed].
@@ -285,10 +283,7 @@ impl Rules {
             shell_lifetime: n(),
             damage_to_weapon_value: n(),
             damage_to_armor_percentage: n(),
-            power_attack_stand: n(),
-            power_attack_forward: n(),
-            power_attack_back: n(),
-            power_attack_side: n(),
+            power_attack_bonus: n(),
             move_2h_penalty: n(),
             ap_attack: crate::vats::ApAttack {
                 pistol: n(),

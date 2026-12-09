@@ -193,6 +193,16 @@ the bullet and note the ruling in the spec it links to.
   the order to survive short gaps only. Recommendation: the order ends with the finished
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
 
+- **Standing power attacks now deal 2.0× damage, no longer 3.0× (#7064).** [hypothesis]
+  Every power attack, the player's and a person's, in every direction, now multiplies by
+  `fDamagePowerAttackBonus` (2.0) [documented: GECK wiki Complete List of GameSettings];
+  the four directional settings (Stand 3.0, Forward, Back, Side 2.0) are listed unused
+  [documented: GECK wiki Unused Game Settings]. That one multiplier covers every direction
+  is a guess, so the visible change rests on it: a standing power attack does a third less.
+  An observer check (standing against directional power attack damage on a fixed target)
+  would settle it; rule otherwise to keep 3.0 standing
+  ([combat rules](spec-notes/combat-rules.md), "Power attacks").
+
 ## Tier 2: movement and controls feel
 
 - **The closer aiming camera and how fast the camera moves between spots (#6799).**
