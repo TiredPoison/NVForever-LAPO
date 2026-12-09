@@ -3389,6 +3389,35 @@ fn an_actor_warning_the_player_stops_faces_it_then_walks_on() {
     assert_eq!(s.ai.agents[&me].activity, Activity::Travelling);
 }
 
+/// #7056 follow-up: an actor warning a player who is in another interior or worldspace
+/// still stops, but does not turn to the player's coordinates there: they are not its
+/// space's (`crate::alert` `warn_step`, as a script's Look).
+#[test]
+fn an_actor_warning_a_player_in_another_space_stops_without_turning() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].activity, Activity::Travelling);
+    assert_ne!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, D);
+    let (me, player) = (FormId(R_TRAVEL), FormId::PLAYER_REF);
+    let at = s.feet(R_TRAVEL);
+    let before = s.ai.agents[&me].walker.heading;
+    // The player 300 units behind it, by its coordinates, but in another interior.
+    let back = fnv_nav::follow::dir_of(before);
+    let behind = [at[0] - 300.0 * back[0], at[1] - 300.0 * back[1], at[2]];
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos) = (Some(FormId(CELL_D)), behind);
+    }
+    s.game.provocations.aggro_inside.insert(me);
+    s.run(3.0);
+    assert!(s.events(R_TRAVEL).iter().any(|e| matches!(e, AiEvent::Warn { target, .. } if *target == player)), "{:?}", s.events(R_TRAVEL));
+    let a = &s.ai.agents[&me];
+    assert_eq!(a.activity, Activity::There);
+    let want = fnv_nav::follow::heading_of([behind[0] - a.walker.feet[0], behind[1] - a.walker.feet[1]]);
+    assert!(fnv_nav::follow::heading_delta(a.walker.heading, want).abs() > 2.0, "turned to {} (the other space's bearing {want})", a.walker.heading);
+}
+
 #[test]
 fn an_actor_in_combat_stops_and_faces_its_target() {
     let f = fixture();

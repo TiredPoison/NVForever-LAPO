@@ -793,7 +793,12 @@ impl Ai {
             a.search = Some(Search::Warning { target });
             self.log(game, actor, AiEvent::Warn { target, away });
         }
-        self.face(game, actor, at, dt);
+        // Whom it warns in another interior or worldspace: those coordinates are not this
+        // space's, so it is not turned to them; it still stands [design: as a script's
+        // Look, #7056].
+        if at.space == self.agents[&actor].walker.space {
+            self.face(game, actor, at, dt);
+        }
         true
     }
 

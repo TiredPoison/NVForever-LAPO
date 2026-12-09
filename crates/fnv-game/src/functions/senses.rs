@@ -41,7 +41,8 @@ pub struct Senses {
     /// Actors whose lines always show their subtitle, heard or not
     /// (AlwaysShowActorSubtitles 1).
     pub always_subtitles: BTreeSet<FormId>,
-    /// Look: the reference each actor's head is held on, until StopLook. Not part of the
+    /// Look: the reference each actor's head is held on, until StopLook or the target
+    /// leaves the loaded area (`Game::end_looks_out_of_loaded_area`). Not part of the
     /// saved state yet.
     pub looks: BTreeMap<FormId, Look>,
     /// When ([`Game::time`]) the animating side last told whether each actor has its
@@ -222,6 +223,31 @@ impl Game<'_> {
     /// it runs, the engine's `script_look.rs` the others).
     pub fn body_looks(&self) -> Vec<(FormId, FormId)> {
         self.senses.looks.iter().filter(|(_, l)| l.rotate_body).map(|(a, l)| (*a, l.target)).collect()
+    }
+
+    /// A script's Look ends once its target leaves the loaded area [documented: GECK wiki
+    /// Look, "until StopLook or the target leaves the loaded area"] (#7056): every frame
+    /// ([`Game::tick`]) the looks whose target is not in the world (disabled, deleted) or
+    /// not in a loaded cell are let go, as StopLook lets one go. "In the loaded area" is
+    /// [`Game::present_in_loaded_space`] in any space: a target moved from one loaded cell
+    /// to another keeps the look, and a run with no cells loaded (headless) keeps every
+    /// look. The player is always in the loaded area. Checked after the frame's scripts: a
+    /// MoveTo of the player loads its new cells at once (`Game::player_entered`), so a
+    /// target a script moves along with the player is never seen out of them.
+    pub(crate) fn end_looks_out_of_loaded_area(&mut self) {
+        if self.senses.looks.is_empty() {
+            return;
+        }
+        let gone: Vec<FormId> = self
+            .senses
+            .looks
+            .iter()
+            .filter(|(_, l)| l.target != FormId::PLAYER_REF && !self.present_in_loaded_space(l.target, None))
+            .map(|(a, _)| *a)
+            .collect();
+        for a in gone {
+            self.senses.looks.remove(&a);
+        }
     }
 }
 

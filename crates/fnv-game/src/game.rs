@@ -6688,6 +6688,8 @@ impl<'a> Game<'a> {
         // Abilities and worn enchantments follow the loaded actors and what they wear,
         // menus included (an item equipped in the Pip-Boy).
         self.sync_loaded_actor_effects();
+        // A script's Look whose target left the loaded area ends (#7056).
+        self.end_looks_out_of_loaded_area();
         if !in_menu {
             self.update_effects(dt);
             self.tick_man_on_fire(dt);
