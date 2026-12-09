@@ -2198,10 +2198,14 @@ pub(crate) fn fight(
             let me_name = tactics::who(g, me);
             match g.awareness.tactics.flights.get(&me).copied() {
                 Some(fl) => {
+                    // Its foe, seen, within the boost radius corners it once, not on every
+                    // update it stays there: again after the flee wait, a fresh hit or the
+                    // foe leaving the radius (`Game::cornered_anew`, #7053).
+                    let near = sees_now && away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
                         let hurt = health < at_spot - 0.5;
-                        let cornered = sees_now && away <= gs.flee_boost_radius;
+                        let cornered = g.cornered_anew(me, near, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         if hurt || cornered || waited {
                             if hurt || cornered {
@@ -2222,6 +2226,10 @@ pub(crate) fn fight(
                                 fl.arrived = Some(g.time);
                             }
                         }
+                    } else {
+                        // On its way: never cornered, but the foe out of the radius ends
+                        // the last cornering.
+                        g.cornered_anew(me, near, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
