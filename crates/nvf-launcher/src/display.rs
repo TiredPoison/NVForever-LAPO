@@ -163,6 +163,10 @@ pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
         "crosshair-spread-scale" => &["50%", "75%", "100%", "150%", "200%", "250%", "300%"],
         "crosshair-shotguns" => &["Pellets", "Aim"],
         "crosshair-shotgun-style" => &["Same", "Cross", "Dot", "Cross and dot", "Circle", "Arrows"],
+        // The Audio renderer (nvf-play audio_stage.rs `StageKind`).
+        "audio-renderer" => &["Vanilla", "Advanced"],
+        "acoustics-output" => &["Headphones", "Speakers"],
+        "acoustics-max-sources" => &["16", "32", "48", "64"],
         _ => return None,
     };
     Some(names.iter().map(|n| choice(*n, *n)).collect())

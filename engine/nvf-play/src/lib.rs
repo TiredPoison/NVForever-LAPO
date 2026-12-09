@@ -11,6 +11,7 @@
 //! [`dialogue`] is the screen for its conversations (docs/design/dialogue-play.md);
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
+pub mod acoustics;
 pub mod after_combat;
 pub mod mem_status;
 pub mod game_files;
@@ -21,7 +22,15 @@ pub mod aim_zoom;
 pub mod touch_action_presentation;
 pub mod touch_movement;
 pub mod ambient;
+pub mod audio_geometry;
+pub mod audio_occlusion;
 pub mod audio_out;
+pub mod audio_stage;
+#[cfg(test)]
+mod audio_parity;
+pub mod ballistics_audio;
+pub mod room_bus;
+pub mod room_size;
 pub mod bindings;
 pub mod blocking;
 pub mod bullet_snap;

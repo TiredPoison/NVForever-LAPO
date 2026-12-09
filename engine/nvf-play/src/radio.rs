@@ -65,7 +65,7 @@
 //!   `INAM`, else the receiver's) minimum and maximum distance and attenuation curve as
 //!   `crate::sfx::distance_gain` uses them; without either template 150 and 1800 units
 //!   (the AMLRadio template's). Receivers and actors are panned as the sound effects are
-//!   (`crate::sfx::Panned`, `SoundAt`, its gains eased over `crate::sfx::PAN_EASE`); the
+//!   (`crate::audio_stage`, `SoundAt`, its gains eased over `crate::sfx::PAN_EASE`); the
 //!   Pip-Boy plays flat, at the listener. A
 //!   receiver is heard only within that maximum distance.
 //! - **No subtitles**: a station's talk lines are heard, never subtitled (owner, list 5
@@ -90,7 +90,8 @@ use crate::music::Space;
 use crate::pause::Paused;
 use crate::player::Player;
 use crate::script::{with_world, ScriptState};
-use crate::sfx::{heard_distance, heard_gain, static_gain, Panned, SecondListener, Sfx, SfxSettings, SoundAt};
+use crate::audio_stage::{Stage, Staged, Voice, VoiceSpec};
+use crate::sfx::{heard_distance, heard_gain, static_gain, SecondListener, Sfx, SfxSettings, SoundAt};
 use crate::sim::SimState;
 use crate::voice::VoiceState;
 use crate::{Location, PlayState, PlayWorld};
@@ -232,6 +233,8 @@ impl Source for RadioDecoder {
         None
     }
 }
+
+impl crate::audio_out::Played for RadioSound {}
 
 impl Decodable for RadioSound {
     type Decoder = RadioDecoder;
@@ -787,7 +790,7 @@ fn play(
     (loc, state, paused, pw, table): (Res<Location>, Res<State<PlayState>>, Res<Paused>, Res<PlayWorld>, Res<TableStation>),
     (player, intro, mut cover, volumes): (Option<Res<Player>>, Option<Res<crate::intro::Intro>>, Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<crate::audio_out::SoundVolumes>>),
     data: Option<Res<nvf_assets::GameData>>,
-    (mut assets, mut panned): (ResMut<Assets<RadioSound>>, ResMut<Assets<Panned<RadioSound>>>),
+    (mut assets, mut staged, stage): (ResMut<Assets<RadioSound>>, ResMut<Assets<Staged<RadioSound>>>, Res<Stage>),
     // The sinks held with the radios: not those fading out after a stop (audio_out).
     (sinks, mut placed): (Query<&AudioSink, (With<RadioEntity>, Without<Retiring>)>, Query<&mut SoundAt, With<RadioEntity>>),
     (tweaks, second): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<SecondListener>>),
@@ -1138,11 +1141,14 @@ fn play(
         level.store(gain.to_bits(), Ordering::Relaxed);
         let meter = sound.meter.clone();
         let entity = match w.at {
-            // Panned where the receiver or actor is (`crate::sfx`).
+            // At the receiver or actor: through the stage (`crate::audio_stage`), its
+            // gains kept current by `crate::sfx`.
             Some(at) => {
                 let at = SoundAt::new(at, Some(&player), second);
-                let handle = panned.add(Panned::new(sound, at.pan.clone()));
-                commands.spawn((AudioPlayer::<Panned<RadioSound>>(handle), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id()
+                match stage.stage(&VoiceSpec::point(at.pan.clone()), sound) {
+                    Voice::Staged(s) => commands.spawn((AudioPlayer::<Staged<RadioSound>>(staged.add(s)), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id(),
+                    Voice::Untouched(s) => commands.spawn((AudioPlayer::<RadioSound>(assets.add(s)), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id(),
+                }
             }
             None => commands.spawn((AudioPlayer::<RadioSound>(assets.add(sound)), PlaybackSettings::DESPAWN, RadioEntity, SoundCategory::Radio)).id(),
         };
@@ -1368,7 +1374,8 @@ impl Plugin for RadioPlugin {
         app.init_resource::<Radio>()
             .init_resource::<TableStation>()
             .add_audio_source::<RadioSound>()
-            .add_audio_source::<Panned<RadioSound>>()
+            .init_resource::<Stage>()
+            .add_audio_source::<Staged<RadioSound>>()
             .add_systems(Startup, (init, load_aids))
             .add_systems(Update, (pipboy_controls, play).chain().after(crate::PlaySet::Scripts))
             .add_systems(Last, (release_files, report));

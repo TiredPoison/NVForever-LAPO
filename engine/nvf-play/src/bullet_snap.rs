@@ -300,7 +300,7 @@ pub(crate) fn tick(
             folder.label(),
             trig.on_player_impact,
         );
-        scaled.write(ScaledSound { sound, at: Some(trig.at), gain: trig.gain });
+        scaled.write(ScaledSound { sound, at: Some(trig.at), gain: trig.gain, velocity: None });
     }
     if !snap.prune_after_tick.is_empty() {
         let prune = std::mem::take(&mut snap.prune_after_tick);

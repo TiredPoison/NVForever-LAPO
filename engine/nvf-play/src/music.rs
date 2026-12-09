@@ -228,6 +228,8 @@ impl Source for LayeredDecoder {
     }
 }
 
+impl crate::audio_out::Played for LayeredMusic {}
+
 impl Decodable for LayeredMusic {
     type Decoder = LayeredDecoder;
 

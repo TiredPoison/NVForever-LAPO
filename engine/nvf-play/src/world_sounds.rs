@@ -499,7 +499,7 @@ pub fn log_impact(s: &Sfx, hit: Option<u32>, actor: bool, code: Option<u32>, mat
         i.and_then(|i| i.edid.as_deref()).unwrap_or("none"),
         sounds.join(", ")
     );
-    ImpactPicked { material, no_material: !actor && hit.is_some() && code.is_none() }
+    ImpactPicked { material, no_material: !actor && hit.is_some() && code.is_none(), shot: None }
 }
 
 /// What an impact picked, for the summary.
@@ -508,6 +508,20 @@ pub struct ImpactPicked {
     pub material: &'static str,
     /// A reference whose collision has no material.
     pub no_material: bool,
+    /// A shot that landed on the world, not on an actor (`crate::ballistics_audio`
+    /// hears a glancing one go on).
+    pub shot: Option<ShotLanded>,
+}
+
+/// Where and how a shot met the world (game space).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotLanded {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    /// The way it was flying.
+    pub dir: [f32; 3],
+    /// Its PROJ, when the weapon and ammo name one.
+    pub projectile: Option<FormId>,
 }
 
 fn init(mut commands: Commands, d: Res<PlayWorld>, data: Option<Res<nvf_assets::GameData>>) {
@@ -1518,7 +1532,10 @@ pub fn script_weapon_sounds(
 ) {
     let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { return };
     if let Some(sfx) = sfx.as_deref_mut() {
-        sync_script_weapon_fx(&rt.game, &mut sfx.forms.weapons, &mut sync.weapons);
+        if sync_script_weapon_fx(&rt.game, &mut sfx.forms.weapons, &mut sync.weapons) {
+            // A weapon's shoot sounds may have changed: the set of shots is built again.
+            sfx.forget_shot_sounds();
+        }
     }
     if let Some(ws) = ws.as_deref_mut() {
         sync_script_weapon_items(&rt.game, &mut ws.forms.items, &mut sync.items);

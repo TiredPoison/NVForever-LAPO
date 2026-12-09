@@ -79,7 +79,8 @@
 
 use crate::player::Player;
 use crate::script::ScriptState;
-use crate::sfx::{heard_by, heard_distance, heard_pan, ActorSound, Pan, Panned, PcmSound, PlaySound, SecondListener};
+use crate::audio_stage::{Stage, Staged, Voice, VoiceFilters, VoiceSpec};
+use crate::sfx::{heard_by, heard_distance, heard_pan, ActorSound, Pan, PcmSound, PlaySound, SecondListener};
 use crate::sim::SimState;
 use crate::{PlaySet, PlayWorld};
 use bevy::audio::Volume;
@@ -596,13 +597,13 @@ fn play(
     mut state: ResMut<VoiceState>,
     mut script: ResMut<ScriptState>,
     sim: Res<SimState>,
-    (sounds, mut panned, player): (Option<ResMut<Assets<AudioSource>>>, Option<ResMut<Assets<Panned<AudioSource>>>>, Option<Res<Player>>),
+    (sounds, mut staged, player): (Option<ResMut<Assets<AudioSource>>>, Option<ResMut<Assets<Staged<AudioSource>>>>, Option<Res<Player>>),
     paused: Res<crate::pause::Paused>,
     // Not a line fading out after it was stopped (audio_out).
     sinks: Query<&AudioSink, (With<VoiceSound>, Without<Retiring>)>,
     (mut effects, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
-    (sfx, sfx_settings): (Option<Res<crate::sfx::Sfx>>, Option<Res<crate::sfx::SfxSettings>>),
-    mut cut_sounds: Option<ResMut<Assets<Panned<PcmSound>>>>,
+    (sfx, sfx_settings, stage): (Option<Res<crate::sfx::Sfx>>, Option<Res<crate::sfx::SfxSettings>>, Option<Res<Stage>>),
+    mut cut_sounds: Option<ResMut<Assets<Staged<PcmSound>>>>,
     (mut cover, second, mut occlusion): (Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<SecondListener>>, Option<ResMut<crate::occlusion::Occlusion>>),
 ) {
     let (player, second) = (player.as_deref(), second.as_deref());
@@ -788,27 +789,37 @@ fn play(
                 let room = sfx.as_ref().and_then(|x| x.room_reverb);
                 let reverb_on = sfx_settings.as_ref().is_some_and(|x| x.reverb);
                 let reverb = crate::reverb::for_voice(room, reverb_on, settings.reverb, pan.is_some() && out_of_hearing.is_none());
-                let entity = match (settings.play, cry.as_ref(), cut_sounds.as_mut()) {
-                    // One cry: its samples, at the speaker's place (or whole at both ears).
-                    (true, Some((pcm, ..)), Some(cut_sounds)) => {
+                // What the stage is asked for (`crate::audio_stage`): at the speaker's place
+                // or flat, the filter, the room. A line that is flat, unfiltered and
+                // whole has nothing done to it and plays as its file is.
+                // Its category: where the run has a shared room (the advanced renderer,
+                // `crate::room_bus`) the line sends into it and rings on after its end.
+                let spec = VoiceSpec { reverb, filter: VoiceFilters::of(filtered, intercom), category: Some(SoundCategory::Voice), ..pan.clone().map_or_else(VoiceSpec::flat, VoiceSpec::point) };
+                let entity = match (settings.play, cry.as_ref(), cut_sounds.as_mut(), stage.as_deref()) {
+                    // One cry: its samples, mixed to one channel, at the speaker's place
+                    // (or whole at both ears). Mixed down, so never untouched.
+                    (true, Some((pcm, ..)), Some(cut_sounds), Some(stage)) => {
                         let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
-                        let pan = pan.clone().unwrap_or_else(|| Pan::new([1.0, 1.0]));
-                        let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb, ..Panned::new(pcm.clone(), pan) });
-                        Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
+                        match stage.stage(&VoiceSpec { downmix: true, ..spec }, pcm.clone()) {
+                            Voice::Staged(s) => Some(commands.spawn((AudioPlayer::<Staged<PcmSound>>(cut_sounds.add(s)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                            Voice::Untouched(_) => None,
+                        }
                     }
                     _ => match (settings.play, sounds.as_mut(), bank.read(path).and_then(|b| crate::sfx::checked(path, b))) {
                         (true, Some(assets), Some(bytes)) => {
                             let source = AudioSource { bytes: bytes.into() };
                             let volume = Volume::Linear(settings.volume.max(0.0));
                             let playback = PlaybackSettings::DESPAWN.with_volume(volume);
-                            // The conversation's line, filtered, at both ears whole.
-                            let pan = pan.clone().or_else(|| (filtered || intercom).then(|| Pan::new([1.0, 1.0])));
-                            match (&pan, panned.as_mut()) {
-                                (Some(pan), Some(panned)) => {
-                                    let handle = panned.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb, ..Panned::new(source, pan.clone()) });
-                                    Some(commands.spawn((AudioPlayer::<Panned<AudioSource>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
-                                }
-                                _ => Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                            // At its place, or the conversation's line filtered, at both
+                            // ears whole: through the stage. Otherwise as it is.
+                            let voice = match (stage.as_deref(), staged.as_mut()) {
+                                (Some(stage), Some(_)) => stage.stage(&spec, source),
+                                _ => Voice::Untouched(source),
+                            };
+                            match (voice, staged.as_mut()) {
+                                (Voice::Staged(s), Some(staged)) => Some(commands.spawn((AudioPlayer::<Staged<AudioSource>>(staged.add(s)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                                (Voice::Staged(s), None) => Some(commands.spawn((AudioPlayer::new(assets.add(s.inner)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                                (Voice::Untouched(source), _) => Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice)).id()),
                             }
                         }
                         _ => None,
@@ -886,8 +897,9 @@ impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VoiceSettings>()
             .init_resource::<VoiceState>()
-            .add_audio_source::<Panned<AudioSource>>()
-            .add_audio_source::<Panned<PcmSound>>()
+            .init_resource::<Stage>()
+            .add_audio_source::<Staged<AudioSource>>()
+            .add_audio_source::<Staged<PcmSound>>()
             .add_systems(Update, (load, hook, play).chain().in_set(PlaySet::Ui))
             .add_systems(Last, report);
         crate::settings::add_setting(

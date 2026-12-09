@@ -1621,7 +1621,7 @@ impl PhysState {
     }
 
     fn source(&self, ctx: &LoadCtx) -> Source {
-        Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
+        Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params, soups: self.world.soup_want() }
     }
 
     /// The work of preparing `cell`, to run on any thread.

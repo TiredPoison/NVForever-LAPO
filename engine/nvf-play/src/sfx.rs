@@ -49,11 +49,12 @@
 //!   eye, facing the player's heading; [`pan_sounds`] follows the listener while a sound
 //!   plays ([`SoundAt`]), and the sound's gains ease to the new ones, a whole unit over
 //!   [`PAN_EASE`] (20 ms, #2217), its first frame at them as they are, one pair of gains
-//!   for both ears of a frame ([`PanEase`], in both decoders: so also for the other
-//!   modules' panned streams). Sounds at the listener (the player's own, interface
-//!   sounds) and the background loops are not panned. Other modules' positioned streams
-//!   use [`Panned`] (placed loops in [`crate::ambient`], radios in [`crate::radio`],
-//!   voices said at a place in `crate::voice`).
+//!   for both ears of a frame. The mixing, the easing and the rest of what is done to a
+//!   placed sound's samples is the spatial stage's (`crate::audio_stage`), for the other
+//!   modules' positioned streams too (placed loops in [`crate::ambient`], radios in
+//!   [`crate::radio`], voices said at a place in `crate::voice`); this module says where
+//!   the sound is and keeps its gains current. Sounds at the listener (the player's own,
+//!   interface sounds) and the background loops are not panned.
 //! - **Split screen's second listener** [design: the usual split-screen rule; the original
 //!   has one player]: player 2's game plays only interface sounds, so player 1's plays the
 //!   world for both ([`SecondListener`], player 2's eye). A sound is as loud as the
@@ -96,6 +97,18 @@
 //!   sound and played by [`crate::ambient`] as it plays sound markers.
 //! - **Reverb** ([`crate::reverb`]): a world sound plays through the reverb environment
 //!   of the listener's acoustic space as it starts, in stereo, with a tail after its file.
+//! - **A shot in a room** [design, the owner's playtest of 2026-12-09: indoors a shot
+//!   "rings out as if outside"]: the stock fire files carry their own long tail
+//!   [observed: `sound\fx\wpn\shotguncaravan\fire_3d\wpn_caravanshotgun_fire_3d_01.wav` is
+//!   2.28 s long, within 20 dB of its peak until 0.55 s and within 40 dB until 1.65 s;
+//!   `sound\fx\wpn\riflevarmint\fire_3d\wpn_varmintriflefire3d_03.wav` 1.29 s, 0.60 s and
+//!   0.85 s], and nothing shortened it in a room. So with the listener in a room (not an
+//!   outdoor preset, not the open air) and the Advanced renderer on, a weapon's shoot
+//!   sound ([`Sfx::is_shot`]: its Shoot 3D, Shoot Dist, Shoot 2D and their mod variants,
+//!   not the shoot loop) plays whole for [`SHOT_HOLD`], then falls 60 dB over
+//!   [`SHOT_FADE`] and ends ([`PcmSound::trimmed`]): the room's reverb, not the file,
+//!   supplies the tail. The exit line counts them (`… shots played without their own
+//!   tail in a room`).
 //! - The sounds animations and doors name in their text keys
 //!   (reloads, footsteps, armour rustle, doors) are sent here by nvforever's
 //!   `anim_sounds.rs` (docs/spec-notes/audio.md §10). Placed sounds and the cells'
@@ -104,10 +117,11 @@
 //! [`SfxSettings`] turns them off (`nvforever --no-sound`) and sets the volume.
 
 use crate::player::Player;
-use crate::reverb::{Preset, Reverb, RoomSend};
-use crate::voice_filter::VoiceFilter;
+use crate::reverb::Preset;
 use crate::PlayWorld;
 use bevy::audio::{ChannelCount, Decodable, Sample, SampleRate, Source, Volume};
+use crate::audio_stage::{Stage, Staged, Voice, VoiceSpec};
+pub use crate::audio_stage::PAN_EASE;
 use crate::audio_out::{stop_sound, AddAudioSource, KeepsSpeed, Retiring, SoundCategory, SoundStops, StopReason};
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
@@ -128,6 +142,8 @@ pub struct SfxSettings {
     pub volume: f32,
     /// World sounds through the acoustic space's reverb ([`crate::reverb`]).
     pub reverb: bool,
+    /// Far sounds arrive late and duller ([`Air`]).
+    pub distance: bool,
     /// Placed sounds muffled by what stands between them and the listener
     /// ([`crate::occlusion`]); off by default.
     pub occlusion: bool,
@@ -135,7 +151,7 @@ pub struct SfxSettings {
 
 impl Default for SfxSettings {
     fn default() -> Self {
-        SfxSettings { play: true, volume: 1.0, reverb: true, occlusion: false }
+        SfxSettings { play: true, volume: 1.0, reverb: true, distance: false, occlusion: false }
     }
 }
 
@@ -154,6 +170,27 @@ pub struct ScaledSound {
     pub sound: FormId,
     pub at: Option<[f32; 3]>,
     pub gain: f32,
+    /// The sound moves from `at` at this velocity (game units a second) while it plays
+    /// ([`Moving`]): a bullet's pass. It is as loud as at the nearest point of its way.
+    pub velocity: Option<[f32; 3]>,
+}
+
+/// A playing sound at a place that moves in a straight line (game units a second):
+/// [`pan_sounds`] moves its [`SoundAt`], so its direction turns and, with the Doppler
+/// cue on, its pitch falls as it passes ([`hear`]).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct Moving(pub [f32; 3]);
+
+/// Where a sound from `at` moving at `velocity` is nearest to `eye` (`at` itself when it
+/// is moving away or not at all).
+pub fn nearest_on_the_way(at: [f32; 3], velocity: [f32; 3], eye: [f32; 3]) -> [f32; 3] {
+    let vv = velocity.iter().map(|v| v * v).sum::<f32>();
+    let t = (0..3).map(|i| (eye[i] - at[i]) * velocity[i]).sum::<f32>() / vv;
+    if t.is_finite() && t > 0.0 {
+        std::array::from_fn(|i| at[i] + velocity[i] * t)
+    } else {
+        at
+    }
 }
 
 /// Play a SOUN once as [`PlaySound`] does, for a sound key of an object's animation group
@@ -393,36 +430,218 @@ pub fn heard_pan(eye: [f32; 3], heading: f32, second: Option<&SecondListener>, a
     }
 }
 
-/// Left and right gains shared with the audio thread while a sound plays, and its muffle
-/// ([`crate::occlusion`]): the targets the main thread sets; the sound eases to them
-/// ([`PanEase`]).
+/// Left and right gains shared with the audio thread while a sound plays: the targets
+/// the main thread sets; the sound eases to them (`crate::audio_stage`, [`PAN_EASE`]).
+///
+/// Beside the gains it carries what only the advanced renderer reads (`audio_stage`'s
+/// `AdvancedVoice`; the vanilla one never looks): where the sound is in the listener's
+/// own frame and how far ([`Pan::set_place`], [`hear`]), what stands between them
+/// ([`Pan::set_blocked`], `crate::audio_occlusion`) and how its pitch bends as the two
+/// close or part ([`Pan::set_bend`]). Each is a plain number stored whole, so the audio
+/// thread reads without a lock; a reader may see one of them a frame newer than another,
+/// which the voice's easing hides.
+///
+/// And where the sound is *heard from* when that is not where it is
+/// ([`Pan::set_heard_from`]): a sound behind a wall is heard from the opening it comes
+/// round by. [`hear`] eases to it and turns the gains and the direction by it; the
+/// distance, the Doppler bend and the place the rays look at stay the sound's own.
 #[derive(Clone, Debug)]
-pub struct Pan(Arc<[AtomicU32; 3]>);
+pub struct Pan(Arc<[AtomicU32; 19]>);
+
+/// What [`Pan`] holds, by index.
+const PAN_PLACE: usize = 2;
+const PAN_DISTANCE: usize = 5;
+const PAN_BLOCK_GAIN: usize = 6;
+const PAN_BLOCK_CUTOFF: usize = 7;
+const PAN_BEND: usize = 8;
+const PAN_WORLD: usize = 9;
+/// Where it is heard from, as an offset from where it is: the target, and where the
+/// easing has it.
+const PAN_FROM: usize = 12;
+const PAN_FROM_NOW: usize = 15;
+/// Main's sound occlusion (`crate::occlusion`): how muffled, 0 to 1. The vanilla stage plays it.
+const PAN_MUFFLE: usize = 18;
+
+/// How much of the way to a new place a sound is heard from is taken a call of [`hear`]
+/// (a frame) [design: a sound slides to a doorway in about a tenth of a second, it does
+/// not jump].
+const FROM_EASE: f32 = 0.15;
 
 impl Pan {
-    /// Not muffled.
+    /// A sound with these gains, no place known (NaN), nothing in the way, no bend.
     pub fn new(gains: [f32; 2]) -> Pan {
-        Pan(Arc::new([AtomicU32::new(gains[0].to_bits()), AtomicU32::new(gains[1].to_bits()), AtomicU32::new(0f32.to_bits())]))
+        let v = [gains[0], gains[1], f32::NAN, f32::NAN, f32::NAN, 0.0, 1.0, f32::INFINITY, 1.0, f32::NAN, f32::NAN, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        Pan(Arc::new(v.map(|x| AtomicU32::new(x.to_bits()))))
     }
 
     /// How muffled the sound is to be, 0 (as it is) to 1 (wholly behind something):
     /// [`crate::occlusion`] sets it.
     pub fn set_muffle(&self, muffle: f32) {
-        self.0[2].store(muffle.to_bits(), Ordering::Relaxed);
+        self.put(PAN_MUFFLE, muffle);
     }
 
     pub fn muffle(&self) -> f32 {
-        f32::from_bits(self.0[2].load(Ordering::Relaxed))
+        self.at(PAN_MUFFLE)
+    }
+
+    fn put(&self, i: usize, v: f32) {
+        self.0[i].store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    fn at(&self, i: usize) -> f32 {
+        f32::from_bits(self.0[i].load(Ordering::Relaxed))
     }
 
     pub fn set(&self, gains: [f32; 2]) {
-        self.0[0].store(gains[0].to_bits(), Ordering::Relaxed);
-        self.0[1].store(gains[1].to_bits(), Ordering::Relaxed);
+        self.put(0, gains[0]);
+        self.put(1, gains[1]);
     }
 
     pub fn get(&self) -> [f32; 2] {
-        [f32::from_bits(self.0[0].load(Ordering::Relaxed)), f32::from_bits(self.0[1].load(Ordering::Relaxed))]
+        [self.at(0), self.at(1)]
     }
+
+    /// Where the sound is for the listener: the unit vector to it in the listener's own
+    /// frame (x right, y up, -z ahead) and the distance in game units. `None`: no one
+    /// direction to render it from (two listeners, no player), so it is panned.
+    pub fn set_place(&self, place: Option<([f32; 3], f32)>) {
+        let (dir, distance) = place.unwrap_or(([f32::NAN; 3], 0.0));
+        for (i, d) in dir.into_iter().enumerate() {
+            self.put(PAN_PLACE + i, d);
+        }
+        self.put(PAN_DISTANCE, distance);
+    }
+
+    /// The direction [`Pan::set_place`] stored, when it is one.
+    pub fn direction(&self) -> Option<[f32; 3]> {
+        let d = [self.at(PAN_PLACE), self.at(PAN_PLACE + 1), self.at(PAN_PLACE + 2)];
+        d.iter().all(|v| v.is_finite()).then_some(d)
+    }
+
+    /// Game units to the sound (0 when no place is known).
+    pub fn distance(&self) -> f32 {
+        self.at(PAN_DISTANCE)
+    }
+
+    /// What stands between the sound and the listener does to it: its level times
+    /// `gain`, and a low-pass at `cutoff` Hz (infinite: none).
+    pub fn set_blocked(&self, gain: f32, cutoff: f32) {
+        self.put(PAN_BLOCK_GAIN, gain);
+        self.put(PAN_BLOCK_CUTOFF, cutoff);
+    }
+
+    /// The gain and cutoff of [`Pan::set_blocked`]; `(1, ∞)` with nothing in the way.
+    pub fn blocked(&self) -> (f32, f32) {
+        (self.at(PAN_BLOCK_GAIN), self.at(PAN_BLOCK_CUTOFF))
+    }
+
+    /// The factor on the sound's speed from the listener and the sound closing or
+    /// parting (Doppler): 1 at rest.
+    pub fn set_bend(&self, bend: f32) {
+        self.put(PAN_BEND, bend);
+    }
+
+    pub fn bend(&self) -> f32 {
+        self.at(PAN_BEND)
+    }
+
+    /// The sound is heard from its own place moved by `offset` (game space; zeros: from
+    /// where it is). `crate::audio_occlusion` sets it for a sound that comes round or
+    /// through something.
+    pub fn set_heard_from(&self, offset: [f32; 3]) {
+        for (i, v) in offset.into_iter().enumerate() {
+            self.put(PAN_FROM + i, if v.is_finite() { v } else { 0.0 });
+        }
+    }
+
+    /// The offset [`Pan::set_heard_from`] asked for.
+    pub fn heard_from(&self) -> [f32; 3] {
+        [self.at(PAN_FROM), self.at(PAN_FROM + 1), self.at(PAN_FROM + 2)]
+    }
+
+    /// One step of the easing toward [`Pan::heard_from`]; the offset now.
+    fn ease_heard_from(&self) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            let (want, now) = (self.at(PAN_FROM + i), self.at(PAN_FROM_NOW + i));
+            let next = now + (want - now) * FROM_EASE;
+            // At rest exactly, so a sound nothing moves is heard from its own place.
+            let next = if (want - next).abs() < 0.5 { want } else { next };
+            self.put(PAN_FROM_NOW + i, next);
+            next
+        })
+    }
+
+    /// Where the sound is in the world (game space), as [`hear`] last had it; `None`
+    /// before anything heard it.
+    pub fn world(&self) -> Option<[f32; 3]> {
+        let w = [self.at(PAN_WORLD), self.at(PAN_WORLD + 1), self.at(PAN_WORLD + 2)];
+        w.iter().all(|v| v.is_finite()).then_some(w)
+    }
+}
+
+/// The unit vector from a listener at `eye` (facing compass `heading`, looking up by
+/// `pitch`, radians) to `at`, in the listener's own frame (x right, y up, -z ahead: the
+/// frame `crate::acoustics` takes), and the distance in game units. `None` for a sound
+/// at the eye or a broken place.
+pub fn listener_frame(eye: [f32; 3], heading: f32, pitch: f32, at: [f32; 3]) -> Option<([f32; 3], f32)> {
+    let d = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len < 1.0 || !len.is_finite() || !heading.is_finite() || !pitch.is_finite() {
+        return None;
+    }
+    let (sh, ch, sp, cp) = (heading.sin(), heading.cos(), pitch.sin(), pitch.cos());
+    let ahead = [sh * cp, ch * cp, sp];
+    let right = [ch, -sh, 0.0];
+    let up = [-sh * sp, -ch * sp, cp];
+    let dot = |a: [f32; 3]| (a[0] * d[0] + a[1] * d[1] + a[2] * d[2]) / len;
+    Some(([dot(right), dot(up), -dot(ahead)], len))
+}
+
+/// The fastest two things close or part and still bend a sound's pitch (game units a
+/// second, the speed of sound: a slower bullet's pass is under it) [design]: past it the
+/// change is a jump (a door, a fast travel), not a motion.
+const BEND_FASTEST: f32 = SPEED_OF_SOUND * UNITS_PER_METRE;
+
+/// How much of a new bend is taken a frame [design: smooths the frame-to-frame noise of a
+/// distance's difference].
+const BEND_EASE: f32 = 0.25;
+
+/// Sets everything of `pan` a listener's pose decides for a sound at `at`: the gains for
+/// the nearer listener ([`heard_pan`]), and for the advanced renderer the place in the
+/// player's frame (none while a second listener is here: one sound cannot be placed for
+/// two heads, so it is panned) and, with `bend_over` (the game seconds since the last
+/// call, when Doppler is on), the bend of its pitch from how the distance changed.
+pub fn hear(pan: &Pan, p: &Player, second: Option<&SecondListener>, at: [f32; 3], bend_over: Option<f32>) {
+    // Heard from the opening it comes round by, when it has one ([`Pan::set_heard_from`]).
+    let moved = pan.ease_heard_from();
+    let from = [at[0] + moved[0], at[1] + moved[1], at[2] + moved[2]];
+    pan.set(heard_pan(p.eye(), p.heading, second, from));
+    for (i, v) in at.into_iter().enumerate() {
+        pan.put(PAN_WORLD + i, v);
+    }
+    // The direction is the opening's, the distance the sound's own.
+    let place = if SecondListener::ear(second).is_some() {
+        None
+    } else {
+        listener_frame(p.eye(), p.heading, p.pitch, at).map(|(direction, distance)| (listener_frame(p.eye(), p.heading, p.pitch, from).map_or(direction, |(d, _)| d), distance))
+    };
+    let before = pan.direction().map(|_| pan.distance());
+    pan.set_place(place);
+    let bend = match (bend_over, before, place) {
+        (Some(dt), Some(before), Some((_, now))) if dt > 1e-4 => {
+            let closing = (before - now) / dt;
+            if closing.abs() > BEND_FASTEST {
+                1.0
+            } else {
+                let target = (1.0 + closing / (SPEED_OF_SOUND * UNITS_PER_METRE)).clamp(0.5, 2.0);
+                pan.bend() + (target - pan.bend()) * BEND_EASE
+            }
+        }
+        // Paused (no time went by): as it was.
+        (Some(_), Some(_), Some(_)) => pan.bend(),
+        _ => 1.0,
+    };
+    pan.set_bend(if bend.is_finite() { bend } else { 1.0 });
 }
 
 /// A sound playing at a place: [`pan_sounds`] turns its [`Pan`] with the listener.
@@ -436,223 +655,47 @@ impl SoundAt {
     /// A sound at `at`, panned for the nearer listener as it is now ([`heard_pan`];
     /// centred without a player).
     pub fn new(at: [f32; 3], player: Option<&Player>, second: Option<&SecondListener>) -> SoundAt {
-        let gains = player.map_or([1.0, 1.0], |p| heard_pan(p.eye(), p.heading, second, at));
-        SoundAt { at, pan: Pan::new(gains) }
-    }
-}
-
-/// How long a panned sound's gain takes to move a whole unit to a new target (#2217)
-/// [design: the same scale as `audio_out::VOLUME_EASE`, so a turn of the listener or a
-/// sound passing does not step the gains between two blocks of samples; how the original
-/// moves its pan is not known]. Timed in the sound's own frames, so slowed playing
-/// stretches it as it stretches the sound.
-pub const PAN_EASE: Duration = Duration::from_millis(20);
-
-/// How long a sound's muffle ([`Pan::muffle`], [`crate::occlusion`]) takes to move a
-/// whole unit [design: slower than the pan, so the rays' steps of a third, ten times a
-/// second, glide into one another and a sound passing a door frame fades].
-pub const MUFFLE_EASE: Duration = Duration::from_millis(150);
-/// The corner of the low-pass a wholly muffled sound plays through, Hz [design]: the
-/// muffled sound is the dry one blended toward its low-passed copy by the muffle.
-pub const MUFFLE_CUTOFF_HZ: f32 = 1000.0;
-/// The share of its level a wholly muffled sound loses (0.7: 10.5 dB) [design]; in
-/// between, that share times the muffle.
-pub const MUFFLE_LOSS: f32 = 0.7;
-
-/// The gains a panned sound plays at, its decoder's own (never the shared [`Pan`]'s):
-/// the first frame plays at the targets as they are, each one after moves each gain
-/// toward its target by at most `step` (a whole unit over [`PAN_EASE`] at the source's
-/// rate); one pair for both channels of a frame. A target that is not a number leaves
-/// its gain where it is (centred, 1, before the first frame). Nothing allocated, no lock.
-///
-/// The muffle eases the same way at its own pace ([`MUFFLE_EASE`]): its first frame takes
-/// the target, then it moves by at most `muffle_step` a frame ([`PanEase::muffled`]).
-#[derive(Clone, Debug)]
-struct PanEase {
-    now: Option<[f32; 2]>,
-    step: f32,
-    muffle: Option<f32>,
-    muffle_step: f32,
-    /// The one-pole low-pass's state and coefficient ([`MUFFLE_CUTOFF_HZ`]).
-    low: f32,
-    low_a: f32,
-}
-
-impl PanEase {
-    fn new(rate: u32) -> PanEase {
-        let rate = rate.max(1) as f32;
-        let cutoff = MUFFLE_CUTOFF_HZ.min(rate * 0.45);
-        PanEase {
-            now: None,
-            step: 1.0 / (rate * PAN_EASE.as_secs_f32()),
-            muffle: None,
-            muffle_step: 1.0 / (rate * MUFFLE_EASE.as_secs_f32()),
-            low: 0.0,
-            low_a: 1.0 - (-std::f32::consts::TAU * cutoff / rate).exp(),
+        let pan = Pan::new([1.0, 1.0]);
+        if let Some(p) = player {
+            hear(&pan, p, second, at, None);
         }
-    }
-
-    /// The sample `x` muffled as far as the eased muffle has reached toward `target`
-    /// (0 to 1; one that is not a number leaves it where it is): unchanged at 0, else
-    /// blended toward its low-passed copy and made quieter (see [`MUFFLE_LOSS`]).
-    fn muffled(&mut self, x: Sample, target: f32) -> Sample {
-        let was = self.muffle.unwrap_or(0.0);
-        let t = if target.is_finite() { target.clamp(0.0, 1.0) } else { was };
-        let k = match self.muffle {
-            None => t,
-            Some(k) => k + (t - k).clamp(-self.muffle_step, self.muffle_step),
-        };
-        self.muffle = Some(k);
-        if k <= 0.0 {
-            return x;
-        }
-        // Coming out of no muffle: the low-pass starts at the sound as it is, not at an old
-        // state, so the blend does not step.
-        if was <= 0.0 {
-            self.low = x;
-        }
-        self.low += self.low_a * (x - self.low);
-        // No subnormal state through a long silence.
-        if self.low.abs() < 1e-30 {
-            self.low = 0.0;
-        }
-        (x + k * (self.low - x)) * (1.0 - MUFFLE_LOSS * k)
-    }
-
-    /// The gains of the next frame, for `target`.
-    fn next(&mut self, target: [f32; 2]) -> [f32; 2] {
-        let now = match self.now {
-            None => target.map(|t| if t.is_finite() { t } else { 1.0 }),
-            Some(now) => [0, 1].map(|i| if target[i].is_finite() { now[i] + (target[i] - now[i]).clamp(-self.step, self.step) } else { now[i] }),
-        };
-        self.now = Some(now);
-        now
+        SoundAt { at, pan }
     }
 }
 
-/// One frame of `channels` samples mixed to one and placed by `pan`, at the gains `ease`
-/// has reached: the left sample and the right one; `None` when the input has ended (the
-/// gains not moved for it).
-fn pan_frame(frame: impl Iterator<Item = Sample>, channels: usize, pan: &Pan, ease: &mut PanEase, filter: Option<&mut VoiceFilter>) -> Option<(Sample, Sample)> {
-    let mut sum = 0.0;
-    let mut n = 0;
-    for s in frame.take(channels.max(1)) {
-        sum += s;
-        n += 1;
-    }
-    if n == 0 {
-        return None;
-    }
-    let mut m = sum / channels.max(1) as f32;
-    if let Some(f) = filter {
-        m = f.run(m);
-    }
-    let m = ease.muffled(m, pan.muffle());
-    let [l, r] = ease.next(pan.get());
-    Some((m * l, m * r))
+/// Game units in a metre, and the speed of sound in air at about 20 °C (m/s).
+pub(crate) const UNITS_PER_METRE: f32 = 70.0;
+pub(crate) const SPEED_OF_SOUND: f32 = 343.0;
+
+/// What the air between a one-shot and the listener does to it, NVForever's own and only
+/// with the "Distance sound" setting on [design: Light, 2026-12-05, "sound travels like
+/// realistic gunshot sounds"; step 1 of ray traced audio]: it arrives late by the time
+/// sound takes, and the high frequencies fade with the distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    /// Seconds of silence before it, at the speed it is played.
+    pub delay: f32,
+    /// The one-pole low-pass's cutoff (Hz).
+    pub cutoff: f32,
 }
 
-/// Another module's sound played at a place: its source, mixed to one channel and
-/// panned, in stereo.
-#[derive(Asset, TypePath, Clone)]
-pub struct Panned<T: Decodable + TypePath + Clone> {
-    pub inner: T,
-    pub pan: Pan,
-    /// Played through this environment's reverb ([`crate::reverb`]).
-    pub reverb: Option<RoomSend>,
-    /// Played through the voice filter ([`crate::voice_filter`]).
-    pub voice_filter: bool,
-    /// Played through a talking activator's mild EQ ([`VoiceFilter::intercom`]); the voice
-    /// filter wins when both are asked.
-    pub intercom_eq: bool,
-}
-
-impl<T: Decodable + TypePath + Clone> Panned<T> {
-    /// Panned, without reverb.
-    pub fn new(inner: T, pan: Pan) -> Panned<T> {
-        Panned { inner, pan, reverb: None, voice_filter: false, intercom_eq: false }
+impl Air {
+    /// For a sound `distance` game units away. The cutoff halves at 100 m and stops at
+    /// 1.5 kHz [design: to be tuned by ear].
+    pub fn at(distance: f32) -> Air {
+        let metres = distance.max(0.0) / UNITS_PER_METRE;
+        Air { delay: metres / SPEED_OF_SOUND, cutoff: (20_000.0 / (1.0 + metres / 100.0)).max(1_500.0) }
     }
 }
 
-pub struct PanDecoder<S> {
-    input: S,
-    pan: Pan,
-    ease: PanEase,
-    right: Option<Sample>,
-    reverb: Option<Reverb>,
-    filter: Option<VoiceFilter>,
-}
-
-impl<S: Source> Iterator for PanDecoder<S> {
-    type Item = Sample;
-
-    fn next(&mut self) -> Option<Sample> {
-        if let Some(r) = self.right.take() {
-            return Some(r);
-        }
-        let c = self.input.channels().get() as usize;
-        let (l, r) = with_reverb(pan_frame(&mut self.input, c, &self.pan, &mut self.ease, self.filter.as_mut()), &mut self.reverb)?;
-        self.right = Some(r);
-        Some(l)
-    }
-}
-
-/// A frame through a sound's reverb, if it has one; once the input has ended
-/// (`None`), the reverb's tail.
-fn with_reverb(frame: Option<(Sample, Sample)>, reverb: &mut Option<Reverb>) -> Option<(Sample, Sample)> {
-    match (frame, reverb) {
-        (Some((l, r)), Some(rv)) => Some(rv.process(l, r)),
-        (None, Some(rv)) => rv.tail(),
-        (frame, None) => frame,
-    }
-}
-
-impl<S: Source> Source for PanDecoder<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        NonZero::new(2).unwrap_or(NonZero::<u16>::MIN)
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.input.sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        let tail = self.reverb.as_ref().map_or(0.0, Reverb::seconds_left);
-        self.input.total_duration().map(|d| d + Duration::from_secs_f32(tail))
-    }
-}
-
-impl<T: Decodable + TypePath + Clone> Decodable for Panned<T> {
-    type Decoder = PanDecoder<T::Decoder>;
-
-    fn decoder(&self) -> Self::Decoder {
-        let input = self.inner.decoder();
-        let reverb = self.reverb.map(|p| p.reverb(input.sample_rate().get()));
-        let rate = input.sample_rate().get();
-        let filter = if self.voice_filter {
-            Some(VoiceFilter::new(rate))
-        } else {
-            self.intercom_eq.then(|| VoiceFilter::intercom(rate))
-        };
-        let ease = PanEase::new(input.sample_rate().get());
-        PanDecoder { input, pan: self.pan.clone(), ease, right: None, reverb, filter }
-    }
-}
-
-/// Decoded samples of a sound file.
+/// Decoded samples of a sound file: the asset of an effect nothing is done to (flat, dry,
+/// its channels kept), and the source of one played through the stage
+/// (`crate::audio_stage`: its place, its room and its air are the stage's).
 #[derive(Asset, TypePath, Clone, Debug)]
 pub struct PcmSound {
     samples: Arc<[f32]>,
     channels: u16,
     rate: u32,
-    /// Played at a place: mixed to one channel and panned, in stereo.
-    pan: Option<Pan>,
-    /// Played through this environment's reverb, in stereo ([`crate::reverb`]).
-    reverb: Option<RoomSend>,
     /// The file's loop region, frames `start..end` (a WAV file's `smpl` chunk, the first
     /// loop): a looping playing plays up to `end`, then goes on from `start`.
     loop_region: Option<(usize, usize)>,
@@ -692,10 +735,6 @@ impl PcmSound {
 pub struct PcmDecoder {
     sound: PcmSound,
     at: usize,
-    /// The gains a placed sound has reached ([`PanEase`]).
-    ease: PanEase,
-    right: Option<Sample>,
-    reverb: Option<Reverb>,
 }
 
 impl PcmDecoder {
@@ -715,39 +754,16 @@ impl PcmDecoder {
             self.at = start * c + (self.at - end * c);
         }
     }
-
-    /// The next frame as a stereo pair (panned, or a mono sound on both ears, or the
-    /// first two channels); `None` at the end.
-    fn stereo_frame(&mut self) -> Option<(Sample, Sample)> {
-        let c = self.sound.channels.max(1) as usize;
-        self.wrap();
-        let frame = self.sound.samples.get(self.at..self.at + c)?;
-        self.at += c;
-        match &self.sound.pan {
-            Some(pan) => pan_frame(frame.iter().copied(), c, pan, &mut self.ease, None),
-            None if c == 1 => Some((frame[0], frame[0])),
-            None => Some((frame[0], frame[1])),
-        }
-    }
 }
 
 impl Iterator for PcmDecoder {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        if self.sound.pan.is_none() && self.reverb.is_none() {
-            self.wrap();
-            let s = self.sound.samples.get(self.at).copied();
-            self.at += 1;
-            return s;
-        }
-        if let Some(r) = self.right.take() {
-            return Some(r);
-        }
-        let frame = self.stereo_frame();
-        let (l, r) = with_reverb(frame, &mut self.reverb)?;
-        self.right = Some(r);
-        Some(l)
+        self.wrap();
+        let s = self.sound.samples.get(self.at).copied();
+        self.at += 1;
+        s
     }
 }
 
@@ -757,8 +773,7 @@ impl Source for PcmDecoder {
     }
 
     fn channels(&self) -> ChannelCount {
-        let c = if self.sound.pan.is_some() || self.reverb.is_some() { 2 } else { self.sound.channels };
-        NonZero::new(c).unwrap_or(NonZero::<u16>::MIN)
+        NonZero::new(self.sound.channels).unwrap_or(NonZero::<u16>::MIN)
     }
 
     fn sample_rate(&self) -> SampleRate {
@@ -769,17 +784,17 @@ impl Source for PcmDecoder {
         if self.sound.looped {
             return None;
         }
-        let tail = self.reverb.as_ref().map_or(0.0, Reverb::seconds_left);
-        Some(Duration::from_secs_f64(self.sound.seconds() + tail as f64))
+        Some(Duration::from_secs_f64(self.sound.seconds()))
     }
 }
+
+impl crate::audio_out::Played for PcmSound {}
 
 impl Decodable for PcmSound {
     type Decoder = PcmDecoder;
 
     fn decoder(&self) -> PcmDecoder {
-        let reverb = self.reverb.map(|p| p.reverb(self.rate));
-        PcmDecoder { sound: self.clone(), at: 0, ease: PanEase::new(self.rate), right: None, reverb }
+        PcmDecoder { sound: self.clone(), at: 0 }
     }
 }
 
@@ -838,6 +853,18 @@ pub fn checked(path: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+/// A shot in a room (module notes) plays this many seconds of its file whole
+/// [design, to be tuned by ear: the crack and the body of the stock fire files, their
+/// first 0.55-0.6 s within 20 dB of the peak, observed in the module notes].
+pub const SHOT_HOLD: f32 = 0.22;
+
+/// … then falls 60 dB over this many seconds, where it ends [design, to be tuned by ear].
+pub const SHOT_FADE: f32 = 0.45;
+
+/// The last seconds of a trimmed sound ([`PcmSound::trimmed`]), ramped linearly to zero so
+/// its end does not click [design: as long as a stop's `audio_out::DECLICK_FADE`].
+pub const TRIM_END_RAMP: f32 = 0.005;
+
 impl PcmSound {
     pub fn seconds(&self) -> f64 {
         self.samples.len() as f64 / (self.channels.max(1) as f64 * self.rate.max(1) as f64)
@@ -845,7 +872,49 @@ impl PcmSound {
 
     /// Interleaved samples (`channels` per frame, `rate` frames per second), unplaced.
     pub fn from_samples(samples: Vec<f32>, channels: u16, rate: u32) -> PcmSound {
-        PcmSound { samples: samples.into(), channels, rate, pan: None, reverb: None, loop_region: None, looped: false }
+        PcmSound { samples: samples.into(), channels, rate, loop_region: None, looped: false }
+    }
+
+    /// This sound going round, as [`start_looping`] plays it: the tests' way in from
+    /// outside this module (`crate::audio_parity`).
+    #[cfg(test)]
+    pub(crate) fn going_round(self) -> PcmSound {
+        PcmSound { looped: true, ..self }
+    }
+
+    /// This sound without its own tail ([`SHOT_HOLD`], module notes): its first `hold`
+    /// seconds as they are, then falling exponentially, 60 dB over `fade` seconds (gain
+    /// 10^(−3·t ÷ fade), t seconds past the hold), and ending there (or at the file's end
+    /// if that comes first); its last [`TRIM_END_RAMP`] go linearly to exactly zero so the
+    /// cut does not click. Same channels and rate, no loop region, not going round. A
+    /// sound no longer than `hold` and a sound going round are returned as they are.
+    pub fn trimmed(&self, hold: f32, fade: f32) -> PcmSound {
+        let c = self.channels.max(1) as usize;
+        let rate = self.rate.max(1) as f32;
+        let frames = self.samples.len() / c;
+        let (hold, fade) = (hold.max(0.0), fade.max(0.0));
+        let hold_frames = (hold * rate).round() as usize;
+        if self.looped || frames <= hold_frames {
+            return self.clone();
+        }
+        let end = (((hold + fade) * rate).round() as usize).clamp(hold_frames, frames);
+        let ramp = ((TRIM_END_RAMP * rate).round() as usize).clamp(1, end.max(1));
+        let mut out = self.samples[..end * c].to_vec();
+        for (i, frame) in out.chunks_exact_mut(c).enumerate() {
+            let mut gain = 1.0;
+            if i >= hold_frames && fade > 0.0 {
+                let t = (i - hold_frames) as f32 / rate;
+                gain = 10f32.powf(-3.0 * t / fade);
+            }
+            if i + ramp >= end {
+                // The last `ramp` frames: (ramp − 1) ÷ ramp down to 0 at the last.
+                gain *= (end - 1 - i) as f32 / ramp as f32;
+            }
+            for s in frame {
+                *s *= gain;
+            }
+        }
+        PcmSound { samples: out.into(), channels: self.channels, rate: self.rate, loop_region: None, looped: false }
     }
 
     /// The file's loop region in frames (`smpl`), when it has one.
@@ -930,6 +999,33 @@ impl PcmSound {
     }
 }
 
+/// How far a sound carries between its two radii, as the power its way along the curve is
+/// raised to (the bits of an `f32`; 1: the data's curve as it is). The advanced renderer
+/// sets [`ADVANCED_CARRY`], once, when it is chosen.
+static CARRY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// The carry of the advanced renderer [design, the owner's playtest 2026-12-08: "sound
+/// could travel slightly further"]: halfway out a sound is where the data's curve has it
+/// at about 0.4 of the way. The radii are untouched, so a sound still ends at its maximum
+/// distance and everything that asks only whether a sound is in reach answers as before.
+pub const ADVANCED_CARRY: f32 = 1.35;
+
+/// Sets how far sounds carry ([`ADVANCED_CARRY`]; 1 for the data's own curve).
+pub fn set_carry(power: f32) {
+    let power = if power.is_finite() { power.clamp(1.0, 3.0) } else { 1.0 };
+    CARRY.store(power.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A sound's way along its curve (0 at the minimum distance, 1 at the maximum) as it is
+/// heard with `carry`.
+pub fn carried(t: f32, carry: f32) -> f32 {
+    if carry == 1.0 {
+        t
+    } else {
+        t.clamp(0.0, 1.0).powf(carry)
+    }
+}
+
 /// The gain of a sound `distance` units from the listener: its attenuation curve between
 /// the minimum and the maximum distance (see the module notes).
 pub fn distance_gain(s: &Sound, distance: f32) -> f32 {
@@ -949,7 +1045,7 @@ pub fn distance_gain(s: &Sound, distance: f32) -> f32 {
     if distance >= max {
         return 0.0;
     }
-    curve_gain(&curve, (distance - min) / (max - min))
+    curve_gain(&curve, carried((distance - min) / (max - min), f32::from_bits(CARRY.load(std::sync::atomic::Ordering::Relaxed))))
 }
 
 /// Whether a sound has no inner and outer radius, so is as loud at any distance: the 2D
@@ -1085,6 +1181,14 @@ pub struct Sfx {
     path_files: HashMap<FormId, String>,
     /// Script sounds (request ids) to fade in once they start ([`ScriptSounds::fades_in`]).
     fades_in: HashMap<u32, f32>,
+    /// Every weapon's shoot sounds ([`Sfx::is_shot`]), built on first use; `None` until
+    /// then and again once a script changed a weapon's sounds ([`Sfx::forget_shot_sounds`]).
+    shot_sounds: Option<HashSet<FormId>>,
+    /// The files played as a shot in a room ([`PcmSound::trimmed`]), by their asset, so a
+    /// shot does not trim its file again; dropped with the file ([`release_files`]).
+    trimmed: HashMap<bevy::asset::AssetId<PcmSound>, PcmSound>,
+    /// Shots played without their own tail in a room (module notes).
+    pub shots_trimmed: u32,
 }
 
 impl Sfx {
@@ -1149,7 +1253,33 @@ impl Sfx {
             files_released: 0,
             path_files: HashMap::new(),
             fades_in: HashMap::new(),
+            shot_sounds: None,
+            trimmed: HashMap::new(),
+            shots_trimmed: 0,
         }
+    }
+
+    /// Whether `sound` is one of a weapon's shoot sounds: Shoot 3D, Shoot Dist, Shoot 2D
+    /// and the mod's three (not the Shoot 3D Looping sound, which goes round). The set is
+    /// built from `forms.weapons` the first time it is asked for.
+    pub(crate) fn is_shot(&mut self, sound: FormId) -> bool {
+        let forms = &self.forms;
+        self.shot_sounds
+            .get_or_insert_with(|| forms.weapons.values().flat_map(|w| [w.shoot_3d, w.shoot_dist, w.shoot_2d, w.mod_shoot_3d, w.mod_shoot_dist, w.mod_shoot_2d]).flatten().collect())
+            .contains(&sound)
+    }
+
+    /// Forget the set of shoot sounds ([`Sfx::is_shot`]): `forms.weapons` changed (a
+    /// script's SetWeaponSound or TempCloneForm, `crate::world_sounds`), so it is built
+    /// again on its next use.
+    pub(crate) fn forget_shot_sounds(&mut self) {
+        self.shot_sounds = None;
+    }
+
+    /// `pcm`, the file of asset `id`, as a shot in a room plays it ([`PcmSound::trimmed`]),
+    /// trimmed once and kept.
+    fn trimmed_shot(&mut self, id: bevy::asset::AssetId<PcmSound>, pcm: &PcmSound) -> PcmSound {
+        self.trimmed.entry(id).or_insert_with(|| pcm.trimmed(SHOT_HOLD, SHOT_FADE)).clone()
     }
 
     /// A sound made for a file: a SOUN of its own from now on, its file that path, no
@@ -1231,7 +1361,7 @@ enum Wanted {
     /// [`PlaySound`]: once, at a place or at the listener.
     Once(Option<[f32; 3]>),
     /// [`ScaledSound`]: once, its loudness times the gain.
-    Scaled(Option<[f32; 3]>, f32),
+    Scaled(Option<[f32; 3]>, f32, Option<[f32; 3]>),
     /// [`KeyedSound`]: once, at a place, logged.
     Keyed([f32; 3]),
     /// [`ActorSound`]: once, at a place, by the record's distances.
@@ -1651,6 +1781,11 @@ fn release_files(real: Res<Time<Real>>, limits: Option<Res<nvf_assets::KeepLimit
     for path in &drop {
         files.remove(path);
     }
+    // A shot's trimmed file goes with its file (asked for again, it is trimmed again).
+    if !drop.is_empty() && !sfx.trimmed.is_empty() {
+        let kept: HashSet<_> = sfx.files.values().filter_map(|state| if let FileState::Ready(h) = state { Some(h.id()) } else { None }).collect();
+        sfx.trimmed.retain(|id, _| kept.contains(id));
+    }
     sfx.files_released += drop.len() as u64;
 }
 
@@ -1691,11 +1826,18 @@ fn collect_files(sfx: &mut Sfx, assets: &mut Assets<PcmSound>) {
 pub(crate) struct Out<'a, 'w, 's> {
     pub commands: &'a mut Commands<'w, 's>,
     pub assets: &'a mut Assets<PcmSound>,
+    /// The sounds played through the stage, and the stage (`crate::audio_stage`).
+    pub staged: &'a mut Assets<Staged<PcmSound>>,
+    pub stage: &'a Stage,
     pub settings: &'a SfxSettings,
     pub player: Option<&'a Player>,
     /// Split screen's player 2, heard for too ([`SecondListener`]).
     pub second: Option<&'a SecondListener>,
 }
+
+/// The effects' assets, as they are and through the stage, and the stage: what a system
+/// needs for an [`Out`].
+type Sounds<'w> = (ResMut<'w, Assets<PcmSound>>, ResMut<'w, Assets<Staged<PcmSound>>>, Res<'w, Stage>);
 
 /// A request: started or played silent at once when its file is ready, a script
 /// answered at once when there is no file to play, otherwise left waiting for its file
@@ -1919,7 +2061,7 @@ fn play(
     settings: Res<SfxSettings>,
     (player, second): (Option<Res<Player>>, Option<Res<SecondListener>>),
     data: Option<Res<nvf_assets::GameData>>,
-    mut assets: ResMut<Assets<PcmSound>>,
+    (mut assets, mut staged, stage): Sounds,
     loop_scale: Option<Res<LoopScale>>,
 ) {
     let (Some(mut sfx), Some(data)) = (sfx, data) else {
@@ -1936,7 +2078,7 @@ fn play(
     }
     let vfs = &data.vfs;
     let ss = &mut *script_sounds;
-    let mut out = Out { commands: &mut commands, assets: &mut assets, settings: &settings, player: player.as_deref(), second: second.as_deref() };
+    let mut out = Out { commands: &mut commands, assets: &mut assets, staged: &mut staged, stage: &stage, settings: &settings, player: player.as_deref(), second: second.as_deref() };
     // LoopSound: any word on a SOUN stops it going round, also one started earlier in
     // this frame, and drops a start of it still waiting for its file; on starts it anew.
     // So on then off in one frame leaves nothing playing [engineering choice; hypothesis:
@@ -2006,7 +2148,7 @@ fn play(
         request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Once(r.at));
     }
     for r in scaled.read() {
-        request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Scaled(r.at, r.gain.max(0.0)));
+        request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Scaled(r.at, r.gain.max(0.0), r.velocity.filter(|v| v.iter().all(|c| c.is_finite()))));
     }
     for r in keyed.read() {
         request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Keyed(r.at));
@@ -2113,7 +2255,7 @@ fn late_start(
     settings: Res<SfxSettings>,
     (player, second): (Option<Res<Player>>, Option<Res<SecondListener>>),
     data: Option<Res<nvf_assets::GameData>>,
-    mut assets: ResMut<Assets<PcmSound>>,
+    (mut assets, mut staged, stage): Sounds,
     playing: Voices,
 ) {
     let (Some(mut sfx), Some(data)) = (sfx, data) else { return };
@@ -2132,7 +2274,7 @@ fn late_start(
         sfx.cancel_replacements(|p| matches!(p.wanted, Wanted::Script { id, .. } if stopped_before(stops, p.sound, id)));
     }
     reconcile(sfx, &playing);
-    let mut out = Out { commands: &mut commands, assets: &mut assets, settings: &settings, player: player.as_deref(), second: second.as_deref() };
+    let mut out = Out { commands: &mut commands, assets: &mut assets, staged: &mut staged, stage: &stage, settings: &settings, player: player.as_deref(), second: second.as_deref() };
     start_replacements(&mut out, sfx, &mut ss.heard);
     start_decided(&mut out, sfx, &data.vfs, &mut ss.heard, true);
 }
@@ -2163,11 +2305,17 @@ pub fn listener_submerged(phys: Option<Res<crate::phys::PhysState>>, player: Opt
 }
 
 /// Turn the sounds playing at a place with the nearer listener ([`heard_pan`]).
-pub fn pan_sounds(player: Option<Res<Player>>, second: Option<Res<SecondListener>>, sounds: Query<&SoundAt>) {
+pub fn pan_sounds(player: Option<Res<Player>>, second: Option<Res<SecondListener>>, time: Option<Res<Time>>, acoustics: Option<Res<crate::audio_stage::Acoustics>>, mut sounds: Query<(&mut SoundAt, Option<&Moving>)>) {
     let Some(p) = player else { return };
-    let (eye, heading, second) = (p.eye(), p.heading, second.as_deref());
-    for s in &sounds {
-        s.pan.set(heard_pan(eye, heading, second, s.at));
+    let dt = time.as_ref().map(|t| t.delta_secs());
+    let bend_over = acoustics.filter(|a| a.doppler()).and(dt);
+    for (mut s, moving) in &mut sounds {
+        if let (Some(Moving(v)), Some(dt)) = (moving, dt) {
+            for (at, v) in s.at.iter_mut().zip(v) {
+                *at += v * dt;
+            }
+        }
+        hear(&s.pan, &p, second.as_deref(), s.at, bend_over);
     }
 }
 
@@ -2344,13 +2492,22 @@ fn one_shot_ready(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Handle<Pcm
     let (at, scale) = match wanted {
         Wanted::Once(at) | Wanted::Script { at, .. } => (at, 1.0),
         // The player's Weapon Volume tweak's shots (`ScaledSound`).
-        Wanted::Scaled(at, gain) => (at, gain),
+        Wanted::Scaled(at, gain, _) => (at, gain),
         Wanted::Keyed(at) | Wanted::Actor(at) => (Some(at), 1.0),
         Wanted::Loop => (None, 1.0),
+    };
+    let moving = match wanted {
+        Wanted::Scaled(Some(_), _, Some(v)) => Some(Moving(v)),
+        _ => None,
     };
     let (s, name, path) = (&r.s, &r.name, &r.path);
     let (settings, eye) = (out.settings, out.player.map(Player::eye));
     let placed = at.zip(out.player).map(|(at, p)| SoundAt::new(at, Some(p), out.second));
+    // A moving sound is as loud, and as late, as at the nearest point of its way.
+    let at = match (at, moving, eye) {
+        (Some(at), Some(Moving(v)), Some(e)) => Some(nearest_on_the_way(at, v, e)),
+        _ => at,
+    };
     let distance = at.zip(eye).map(|(at, e)| ((at[0] - e[0]).powi(2) + (at[1] - e[1]).powi(2) + (at[2] - e[2]).powi(2)).sqrt());
     // Another actor's sound goes by its distances also when it is 2D ([`ActorSound`]).
     let at_distance = |d: f32| if matches!(wanted, Wanted::Actor(_)) { distance_gain(s, d) } else { placed_gain(s, d) };
@@ -2484,13 +2641,35 @@ fn one_shot_ready(out: &mut Out, sfx: &mut Sfx, r: &Resolved, handle: Handle<Pcm
         sfx.reverb_send_sum += p.send;
         debug!("sfx: {name} through reverb {} (send {:.2})", p.preset.name, p.send);
     }
-    let own = |pcm: PcmSound, pan: Option<Pan>| PcmSound { pan, reverb, ..pcm };
-    let mut e = match (placed, out.assets.get(&handle).cloned()) {
-        // This playing's own asset: the samples are shared, the pan and reverb are its own.
-        (Some(placed), Some(pcm)) => out.commands.spawn((AudioPlayer::<PcmSound>(out.assets.add(own(pcm, Some(placed.pan.clone())))), playback, placed, SfxSound, category)),
-        (None, Some(pcm)) if reverb.is_some() => out.commands.spawn((AudioPlayer::<PcmSound>(out.assets.add(own(pcm, None))), playback, SfxSound, category)),
+    // Only a sound at a place comes through the air.
+    let air = distance.filter(|_| settings.distance && placed.is_some()).map(Air::at);
+    if let (Some(a), Some(d)) = (air.filter(|a| a.delay >= 0.2), distance) {
+        info!("sfx distance: {name} {:.0} m away, {:.0} ms late, highs to {:.0} Hz", d / UNITS_PER_METRE, a.delay * 1000.0, a.cutoff);
+    }
+    // What the stage is asked for (`crate::audio_stage`): at its place or flat, in the
+    // room, through the air. An effect nothing is done to stays the shared asset.
+    let spec = VoiceSpec { reverb, air: air.map(|a| (a, speed)), whole_frames: true, category: Some(category), ..placed.as_ref().map_or_else(VoiceSpec::flat, |p| VoiceSpec::point(p.pan.clone())) };
+    // A shot in a room (module notes): with the Advanced renderer its file's own tail is
+    // faded out early and the room's reverb supplies the tail. Only the staged voice is
+    // trimmed: one the stage leaves untouched (`Voice::Untouched`, the last arm below)
+    // plays the shared asset whole. That happens only to a flat sound with no reverb (off,
+    // or kept out by its record) and no air; the Advanced renderer refuses no other.
+    let in_a_room = sfx.room_reverb.is_some_and(|p| !p.outdoor() && p.name != crate::reverb::OPEN_AIR.name);
+    let trim = in_a_room && !interface && out.stage.kind() == crate::audio_stage::StageKind::Advanced && sfx.is_shot(sound);
+    let pcm = out.assets.get(&handle).map(|pcm| if trim { sfx.trimmed_shot(handle.id(), pcm) } else { pcm.clone() });
+    let voice = pcm.map(|pcm| out.stage.stage(&spec, pcm));
+    if trim && matches!(voice, Some(Voice::Staged(_))) {
+        sfx.shots_trimmed += 1;
+    }
+    let mut e = match (voice, placed) {
+        // This playing's own asset: the samples are shared, the place and the room are its own.
+        (Some(Voice::Staged(s)), Some(placed)) => out.commands.spawn((AudioPlayer::<Staged<PcmSound>>(out.staged.add(s)), playback, placed, SfxSound, category)),
+        (Some(Voice::Staged(s)), None) => out.commands.spawn((AudioPlayer::<Staged<PcmSound>>(out.staged.add(s)), playback, SfxSound, category)),
         _ => out.commands.spawn((AudioPlayer::<PcmSound>(handle), playback, SfxSound, category)),
     };
+    if let Some(moving) = moving {
+        e.insert(moving);
+    }
     if interface {
         e.insert(KeepsSpeed);
     } else {
@@ -2542,7 +2721,7 @@ impl Sfx {
     }
 }
 
-fn report(mut exit: MessageReader<AppExit>, sfx: Option<Res<Sfx>>, stops: Option<Res<SoundStops>>) {
+fn report(mut exit: MessageReader<AppExit>, sfx: Option<Res<Sfx>>, stops: Option<Res<SoundStops>>, stage: Option<Res<Stage>>) {
     if let (Some(_), Some(s)) = (exit.read().last(), sfx) {
         // The sounds stopped before their end and the voice slots (#2217), told whether
         // or not anything played.
@@ -2551,10 +2730,13 @@ fn report(mut exit: MessageReader<AppExit>, sfx: Option<Res<Sfx>>, stops: Option
             info!("{}", stops.declick_line());
         }
         info!("{}", s.voices_line());
+        if let Some(stage) = stage {
+            info!("{}", stage.line());
+        }
         if s.played + s.silent + s.failed + s.waits.cancelled + s.waits.rolls_skipped + s.waits.too_late > 0 || !s.waiting.is_empty() {
             info!(
-                "sfx: {} sounds played, {} too quiet or switched off, {} without a file we can play; {} silenced under water (at most {:.0} under a surface), {} 2D sounds not panned; {} not started at the voice limit, at most {} one-shots at once; {} placed by a curve of their own",
-                s.played, s.silent, s.failed, s.muted_submerged, s.deepest, s.flat_2d, s.voice_limited, s.most_voices, s.own_curve
+                "sfx: {} sounds played, {} too quiet or switched off, {} without a file we can play; {} silenced under water (at most {:.0} under a surface), {} 2D sounds not panned; {} not started at the voice limit, at most {} one-shots at once; {} placed by a curve of their own; {} shots played without their own tail in a room",
+                s.played, s.silent, s.failed, s.muted_submerged, s.deepest, s.flat_2d, s.voice_limited, s.most_voices, s.own_curve, s.shots_trimmed
             );
             // Sounds whose file was still being read when they were asked for (#1428).
             let w = &s.waits;
@@ -2598,7 +2780,9 @@ pub struct SfxPlugin;
 impl Plugin for SfxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SfxSettings>()
+            .init_resource::<Stage>()
             .add_audio_source::<PcmSound>()
+            .add_audio_source::<Staged<PcmSound>>()
             .add_message::<PlaySound>()
             .add_message::<ScaledSound>()
             .add_message::<KeyedSound>()
@@ -2616,12 +2800,152 @@ impl Plugin for SfxPlugin {
         add_late_start(app);
         crate::reverb::build(app);
         crate::occlusion::build(app);
+        crate::audio_occlusion::build(app);
+        crate::audio_geometry::build(app);
+    crate::room_size::build(app);
+        crate::room_bus::build(app);
+        crate::ballistics_audio::build(app);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shot in a room: its first `hold` whole, then 60 dB down over `fade`, where it ends
+    /// at exactly zero; channels and rate kept, no loop.
+    #[test]
+    fn trimmed_holds_then_falls_and_ends_at_zero() {
+        let sound = PcmSound::from_samples(vec![1.0; 2 * 2000], 2, 1000);
+        let t = sound.trimmed(0.2, 0.4);
+        assert_eq!((t.channels(), t.rate()), (2, 1000));
+        assert_eq!(t.samples().len(), 1200, "0.6 s of stereo frames");
+        assert!(t.samples()[..400].iter().all(|&s| s == 1.0), "the hold is whole");
+        // Half the fade in: 30 dB down, 10^-1.5.
+        let mid = t.samples()[400 * 2];
+        let want = 10f32.powf(-1.5);
+        assert!((mid - want).abs() <= want * 0.1, "{mid} at hold + fade/2, want about {want}");
+        assert!(t.samples()[401 * 2] < mid, "it keeps falling");
+        assert_eq!(*t.samples().last().unwrap(), 0.0, "it ends at zero");
+        assert_eq!(t.samples()[t.samples().len() - 2], 0.0, "both channels of the last frame");
+        assert!(t.loop_region().is_none() && !t.looped);
+    }
+
+    /// A sound no longer than the hold, and one going round, are played as they are.
+    #[test]
+    fn trimmed_leaves_short_and_looped_sounds() {
+        let short = PcmSound::from_samples(vec![0.5; 100], 1, 1000);
+        let t = short.trimmed(0.2, 0.4);
+        assert!(Arc::ptr_eq(&t.samples, &short.samples), "0.1 s: unchanged");
+        let round = PcmSound::from_samples(vec![0.5; 4000], 2, 1000).going_round();
+        let t = round.trimmed(0.2, 0.4);
+        assert!(Arc::ptr_eq(&t.samples, &round.samples) && t.looped, "going round: unchanged");
+    }
+
+    /// A weapon's shoot sounds are shots, its shoot loop is not; a forgotten set is built
+    /// again from the weapons as they are then.
+    #[test]
+    fn shot_sounds_are_a_weapons_shoot_sounds() {
+        let mut forms = FxForms::default();
+        forms.weapons.insert(FormId(0x10), fnv_combat::fx::WeaponFx { shoot_3d: Some(FormId(1)), mod_shoot_2d: Some(FormId(2)), shoot_loop: Some(FormId(3)), ..Default::default() });
+        let mut sfx = Sfx::new(forms);
+        assert!(sfx.is_shot(FormId(1)) && sfx.is_shot(FormId(2)));
+        assert!(!sfx.is_shot(FormId(3)), "the shoot loop goes round");
+        sfx.forms.weapons.get_mut(&FormId(0x10)).unwrap().shoot_3d = Some(FormId(4));
+        assert!(sfx.is_shot(FormId(1)), "kept until forgotten");
+        sfx.forget_shot_sounds();
+        assert!(sfx.is_shot(FormId(4)) && !sfx.is_shot(FormId(1)));
+    }
+
+    /// The advanced renderer's carry: louder between the radii, the same at both ends.
+    /// (The data's own curve, carry 1, is every other test here.)
+    #[test]
+    fn a_sound_that_carries_is_louder_between_its_radii_and_ends_where_it_did() {
+        assert_eq!(carried(0.37, 1.0).to_bits(), 0.37f32.to_bits(), "the data's curve to the bit");
+        assert_eq!((carried(0.0, ADVANCED_CARRY), carried(1.0, ADVANCED_CARRY)), (0.0, 1.0));
+        let half = carried(0.5, ADVANCED_CARRY);
+        assert!(half > 0.35 && half < 0.45, "{half}");
+        let mut last = 0.0;
+        for i in 1..=20 {
+            let t = i as f32 / 20.0;
+            let now = carried(t, ADVANCED_CARRY);
+            assert!(now > last && now <= t, "{t}: {now}");
+            last = now;
+        }
+    }
+
+    /// A sound that moves past the listener: nearest where its way passes them, and its
+    /// pitch above its own coming and below it going.
+    #[test]
+    fn a_passing_sound_falls_in_pitch() {
+        let eye = [0.0, 0.0, 0.0];
+        assert_eq!(nearest_on_the_way([-3000.0, 400.0, 0.0], [15_000.0, 0.0, 0.0], eye), [0.0, 400.0, 0.0]);
+        assert_eq!(nearest_on_the_way([3000.0, 400.0, 0.0], [15_000.0, 0.0, 0.0], eye), [3000.0, 400.0, 0.0], "going away: where it is");
+        assert_eq!(nearest_on_the_way([3000.0, 400.0, 0.0], [0.0; 3], eye), [3000.0, 400.0, 0.0]);
+        let p = Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let (pan, dt, v) = (Pan::new([1.0, 1.0]), 1.0 / 60.0, 15_000.0);
+        let mut x = -3000.0;
+        hear(&pan, &p, None, [x, 400.0, 0.0], None);
+        let (mut coming, mut going) = (1.0f32, 1.0f32);
+        for _ in 0..24 {
+            x += v * dt;
+            hear(&pan, &p, None, [x, 400.0, 0.0], Some(dt));
+            if x < -500.0 {
+                coming = coming.max(pan.bend());
+            } else if x > 500.0 {
+                going = going.min(pan.bend());
+            }
+        }
+        assert!(coming > 1.3 && going < 0.75, "{coming} then {going}");
+    }
+
+    /// A sound behind a wall is heard from the opening: the direction and the gains
+    /// slide there, the distance and the place the rays look at stay the sound's own.
+    #[test]
+    fn a_sound_is_heard_from_where_it_comes_round() {
+        let p = Player { heading: 0.4, pitch: 0.0, eye_height: 100.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let eye = p.eye();
+        let ahead = [p.heading.sin(), p.heading.cos(), 0.0];
+        let right = [p.heading.cos(), -p.heading.sin(), 0.0];
+        let at = [eye[0] + ahead[0] * 1000.0, eye[1] + ahead[1] * 1000.0, eye[2]];
+        let pan = Pan::new([1.0, 1.0]);
+        hear(&pan, &p, None, at, None);
+        let (straight, far) = (pan.direction().unwrap(), pan.distance());
+        assert!(straight[2] < -0.99 && (far - 1000.0).abs() < 1.0, "ahead: {straight:?} {far}");
+        assert_eq!(pan.heard_from(), [0.0; 3]);
+        // An opening 600 units to the listener's right of the sound.
+        pan.set_heard_from([right[0] * 600.0, right[1] * 600.0, 0.0]);
+        hear(&pan, &p, None, at, None);
+        let first = pan.direction().unwrap();
+        assert!(first[0] > 0.05 && first[0] < 0.2, "a step of the way, not a jump: {first:?}");
+        for _ in 0..80 {
+            hear(&pan, &p, None, at, None);
+        }
+        let there = pan.direction().unwrap();
+        assert!((there[0] - 600.0 / (600.0f32.powi(2) + 1000.0f32.powi(2)).sqrt()).abs() < 1e-3, "{there:?}");
+        assert!((pan.distance() - 1000.0).abs() < 1.0, "the distance is the sound's own");
+        assert_eq!(pan.world(), Some(at));
+        let [l, r] = pan.get();
+        assert!(r > l, "and the plain gains turn with it: {l} {r}");
+        // Clear again: back to its own place, exactly.
+        pan.set_heard_from([0.0; 3]);
+        for _ in 0..80 {
+            hear(&pan, &p, None, at, None);
+        }
+        assert_eq!(pan.direction().unwrap(), straight);
+        pan.set_heard_from([f32::NAN, 1.0, 2.0]);
+        assert_eq!(pan.heard_from(), [0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_far_sound_comes_late_and_duller() {
+        // 200 m at 70 units a metre: 0.583 s at 343 m/s.
+        let far = Air::at(200.0 * 70.0);
+        assert!((far.delay - 0.5831).abs() < 1e-3, "{far:?}");
+        assert!(far.cutoff < Air::at(10.0 * 70.0).cutoff);
+        assert_eq!(Air::at(100_000.0 * 70.0).cutoff, 1_500.0);
+        assert_eq!(Air::at(0.0).delay, 0.0);
+    }
 
     #[test]
     fn the_voice_limit_holds_back_a_crowd() {
@@ -2736,163 +3060,15 @@ mod tests {
     }
 
     #[test]
-    fn a_panned_sound_is_stereo() {
-        let pan = Pan::new([1.0, 0.5]);
-        let mono = PcmSound { samples: vec![0.8, -0.4].into(), channels: 1, rate: 22050, pan: Some(pan.clone()), reverb: None, loop_region: None, looped: false };
-        let d = mono.decoder();
-        assert_eq!(d.channels().get(), 2);
-        assert_eq!(d.collect::<Vec<_>>(), vec![0.8, 0.4, -0.4, -0.2]);
-        // Stereo in: the two channels are mixed to one, then placed; a frame cut short
-        // at the end is dropped.
-        let stereo = PcmSound { samples: vec![0.2, 0.6, 1.0, 1.0, 0.5].into(), channels: 2, rate: 22050, pan: Some(pan.clone()), reverb: None, loop_region: None, looped: false };
-        assert_eq!(stereo.decoder().collect::<Vec<_>>(), vec![0.4, 0.2, 1.0, 0.5]);
-        // Not placed: as it is.
-        let plain = PcmSound { pan: None, ..mono.clone() };
-        assert_eq!(plain.decoder().channels().get(), 1);
-        assert_eq!(plain.decoder().collect::<Vec<_>>(), vec![0.8, -0.4]);
-        // Another module's source, panned.
-        let other = Panned::new(plain, pan);
-        assert_eq!(other.decoder().channels().get(), 2);
-        assert_eq!(other.decoder().collect::<Vec<_>>(), vec![0.8, 0.4, -0.4, -0.2]);
-    }
-
-    #[test]
-    fn pan_gains_ease_in_both_decoders() {
-        const RATE: u32 = 48_000;
-        let step = 1.0 / (RATE as f32 * PAN_EASE.as_secs_f32());
-        let ones = |pan: Option<Pan>| PcmSound { samples: vec![1.0; RATE as usize].into(), channels: 1, rate: RATE, pan, reverb: None, loop_region: None, looped: false };
-        // A placed PCM sound, and another module's source panned (the same file unplaced
-        // under `Panned`): a constant 1, so each frame plays its gains as they are.
-        let pcm_pan = Pan::new([1.0, 0.3]);
-        let other_pan = Pan::new([1.0, 0.3]);
-        let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
-            ("pcm", pcm_pan.clone(), Box::new(ones(Some(pcm_pan)).decoder())),
-            ("panned", other_pan.clone(), Box::new(Panned::new(ones(None), other_pan).decoder())),
-        ];
-        for (name, pan, mut d) in decoders {
-            let mut frame = || (d.next().unwrap(), d.next().unwrap());
-            // The first frames at the targets as they are, not eased in from anywhere.
-            for _ in 0..3 {
-                assert_eq!(frame(), (1.0, 0.3), "{name}");
-            }
-            // The listener turns: the sound swaps sides. Each gain moves by a step at most
-            // a frame, steadily, both of a frame from one pair (the two moves mirror each
-            // other, so a right sample of another frame than its left would show).
-            pan.set([0.3, 1.0]);
-            let mut last = (1.0f32, 0.3f32);
-            let mut frames = 0;
-            while last != (0.3, 1.0) {
-                let (l, r) = frame();
-                frames += 1;
-                assert!(l <= last.0 && last.0 - l <= step * 1.001, "{name} frame {frames}: left {} -> {l}", last.0);
-                assert!(r >= last.1 && r - last.1 <= step * 1.001, "{name} frame {frames}: right {} -> {r}", last.1);
-                assert!((l + r - 1.3).abs() < 1e-4, "{name} frame {frames}: {l} {r}, not one pair");
-                last = (l, r);
-                assert!(frames < RATE as usize / 10, "{name}: never settles");
-            }
-            // 0.7 of a unit takes 0.7 of PAN_EASE, give or take a frame; then it stays.
-            let expected = 0.7 / step;
-            assert!((frames as f32 - expected).abs() <= 2.0, "{name}: {frames} frames, about {expected} expected");
-            for _ in 0..100 {
-                assert_eq!(frame(), (0.3, 1.0), "{name}: settled at the targets");
-            }
-            // A target that is not a number holds the gain where it is.
-            pan.set([f32::NAN, 1.0]);
-            assert_eq!(frame(), (0.3, 1.0), "{name}");
-        }
-    }
-
-    /// A 4 kHz tone (well above the muffle's corner) at `rate`, `n` frames.
-    fn tone(rate: u32, n: usize) -> Vec<f32> {
-        (0..n).map(|i| (std::f32::consts::TAU * 4000.0 * i as f32 / rate as f32).sin() * 0.5).collect()
-    }
-
-    fn peak(s: &[f32]) -> f32 {
-        s.iter().fold(0.0f32, |m, x| m.max(x.abs()))
-    }
-
-    #[test]
-    fn an_unmuffled_sound_plays_exactly_as_before() {
-        const RATE: u32 = 44_100;
-        let samples = tone(RATE, 2000);
-        let pan = Pan::new([1.0, 0.6]);
-        assert_eq!(pan.muffle(), 0.0, "a new pan is not muffled");
-        let sound = PcmSound { samples: samples.clone().into(), channels: 1, rate: RATE, pan: Some(pan), reverb: None, loop_region: None, looped: false };
-        let out: Vec<f32> = sound.decoder().collect();
-        let want: Vec<f32> = samples.iter().flat_map(|&x| [x, x * 0.6]).collect();
-        assert_eq!(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "bit for bit");
-    }
-
-    #[test]
-    fn a_muffled_sound_is_quieter_and_duller_in_both_decoders() {
-        const RATE: u32 = 44_100;
-        let samples = tone(RATE, RATE as usize / 2);
-        let pcm_pan = Pan::new([1.0, 1.0]);
-        let other_pan = Pan::new([1.0, 1.0]);
-        let plain = PcmSound { samples: samples.clone().into(), channels: 1, rate: RATE, pan: None, reverb: None, loop_region: None, looped: false };
-        let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
-            ("pcm", pcm_pan.clone(), Box::new(PcmSound { pan: Some(pcm_pan.clone()), ..plain.clone() }.decoder())),
-            ("panned", other_pan.clone(), Box::new(Panned::new(plain.clone(), other_pan).decoder())),
-        ];
-        for (name, pan, mut d) in decoders {
-            // Wholly muffled from its first frame: no easing in from clear.
-            pan.set_muffle(1.0);
-            let left: Vec<f32> = (0..RATE as usize / 2).map(|_| { let l = d.next().unwrap(); d.next(); l }).collect();
-            let settled = peak(&left[1000..]);
-            // The level loss alone would leave 0.3 of 0.5; the low-pass takes much more of 4 kHz.
-            assert!(settled < 0.5 * (1.0 - MUFFLE_LOSS) * 0.5, "{name}: peak {settled}");
-            assert!(settled > 0.0, "{name}: still heard");
-            assert!(peak(&left[..3]) < 0.5 * (1.0 - MUFFLE_LOSS) + 1e-6, "{name}: muffled from the start");
-        }
-    }
-
-    #[test]
-    fn the_muffle_eases_and_a_broken_target_holds_it() {
-        const RATE: u32 = 48_000;
-        let step = 1.0 / (RATE as f32 * MUFFLE_EASE.as_secs_f32());
-        let mut ease = PanEase::new(RATE);
-        // A constant 1: the low-pass passes it whole, so a frame shows the level alone.
-        assert_eq!(ease.muffled(1.0, 0.0), 1.0);
-        let mut last = 1.0;
-        let mut frames = 0;
-        loop {
-            let y = ease.muffled(1.0, 1.0);
-            frames += 1;
-            assert!(y <= last && last - y <= MUFFLE_LOSS * step * 1.01 + 1e-6, "frame {frames}: {last} -> {y}");
-            last = y;
-            if (y - (1.0 - MUFFLE_LOSS)).abs() < 1e-5 {
-                break;
-            }
-            assert!(frames < RATE as usize, "never settles");
-        }
-        let expected = 1.0 / step;
-        assert!((frames as f32 - expected).abs() <= 2.0, "{frames} frames, about {expected} expected");
-        assert!((ease.muffled(1.0, f32::NAN) - (1.0 - MUFFLE_LOSS)).abs() < 1e-5, "NaN holds");
-        assert!((ease.muffled(1.0, 7.0) - (1.0 - MUFFLE_LOSS)).abs() < 1e-5, "past 1 is 1");
-        // Back to clear: exactly the sound again once there.
-        for _ in 0..RATE {
-            ease.muffled(0.25, 0.0);
-        }
-        assert_eq!(ease.muffled(0.25, 0.0), 0.25);
-    }
-
-    #[test]
-    fn a_sound_through_reverb_is_stereo_with_a_tail() {
-        let room = crate::reverb::preset(Some("Small Room"));
-        let mono = PcmSound { samples: vec![0.5; 100].into(), channels: 1, rate: 22050, pan: None, reverb: room.map(RoomSend::full), loop_region: None, looped: false };
-        let d = mono.decoder();
-        assert_eq!(d.channels().get(), 2);
-        let tail = crate::reverb::Reverb::tail_seconds(room.unwrap());
-        assert!((d.total_duration().unwrap().as_secs_f64() - (100.0 / 22050.0 + tail as f64)).abs() < 1e-3);
-        let out: Vec<f32> = d.collect();
-        assert_eq!(out.len(), 2 * (100 + (tail * 22050.0) as usize));
-        // The dry sound first, on both ears, before any reflection arrives.
-        assert_eq!(&out[..4], &[0.5, 0.5, 0.5, 0.5]);
-        // Something rings on after the file's end.
-        assert!(out[200..].iter().any(|s| s.abs() > 1e-4));
-        // A panned sound keeps its pan in the dry part.
-        let panned = PcmSound { pan: Some(Pan::new([1.0, 0.5])), ..mono };
-        assert_eq!(&panned.decoder().collect::<Vec<_>>()[..2], &[0.5, 0.25]);
+    fn an_effect_nothing_is_done_to_plays_as_its_file_is() {
+        // Its own channels and samples; the place, the room and the air are the stage's
+        // (`crate::audio_stage`).
+        let mono = PcmSound::from_samples(vec![0.8, -0.4], 1, 22050);
+        assert_eq!(mono.decoder().channels().get(), 1);
+        assert_eq!(mono.decoder().collect::<Vec<_>>(), vec![0.8, -0.4]);
+        let stereo = PcmSound::from_samples(vec![0.2, 0.6, 1.0, 1.0, 0.5], 2, 22050);
+        assert_eq!(stereo.decoder().channels().get(), 2);
+        assert_eq!(stereo.decoder().collect::<Vec<_>>(), vec![0.2, 0.6, 1.0, 1.0, 0.5]);
     }
 
     #[test]
@@ -3243,6 +3419,8 @@ mod tests {
             .init_resource::<SfxSettings>()
             .init_resource::<ScriptSounds>()
             .init_resource::<Assets<PcmSound>>()
+            .init_resource::<Assets<Staged<PcmSound>>>()
+            .init_resource::<Stage>()
             .add_message::<PlaySound>()
             .add_message::<ScaledSound>()
             .add_message::<KeyedSound>()
@@ -3632,7 +3810,7 @@ mod tests {
         app.world_mut().resource_mut::<Sfx>().forms.sounds.insert(FOLDER_BED, record("TestBed", Some("fx\\beds"), &["Loop"]));
         app.init_resource::<crate::ambient::Ambient>()
             .init_resource::<Assets<LayeredMusic>>()
-            .init_resource::<Assets<Panned<LayeredMusic>>>()
+            .init_resource::<Assets<Staged<LayeredMusic>>>()
             .add_systems(Update, bed_wanted.after(prepare).before(play));
         // While the index is listed the bed is tried each frame, not remembered as
         // having no file.
@@ -3689,6 +3867,7 @@ mod tests {
     fn sound_app_with_output() -> (App, TestFiles) {
         let (mut app, files) = sound_app();
         crate::audio_out::test_output::<PcmSound>(&mut app);
+        crate::audio_out::test_output_also::<Staged<PcmSound>>(&mut app);
         add_late_start(&mut app);
         (app, files)
     }
@@ -4034,9 +4213,9 @@ mod tests {
         let (mut app, _files) = sound_app();
         let once = |app: &mut App| {
             app.world_mut()
-                .run_system_once(|mut commands: Commands, mut sfx: ResMut<Sfx>, mut assets: ResMut<Assets<PcmSound>>, data: Res<nvf_assets::GameData>, settings: Res<SfxSettings>| {
+                .run_system_once(|mut commands: Commands, mut sfx: ResMut<Sfx>, mut assets: ResMut<Assets<PcmSound>>, mut staged: ResMut<Assets<Staged<PcmSound>>>, stage: Res<Stage>, data: Res<nvf_assets::GameData>, settings: Res<SfxSettings>| {
                     collect_files(&mut sfx, &mut assets);
-                    let mut out = Out { commands: &mut commands, assets: &mut assets, settings: &settings, player: None, second: None };
+                    let mut out = Out { commands: &mut commands, assets: &mut assets, staged: &mut staged, stage: &stage, settings: &settings, player: None, second: None };
                     one_shot_heard(&mut out, &mut sfx, &data.vfs, BEEP, None, &mut None)
                 })
                 .unwrap()
@@ -4064,9 +4243,9 @@ mod tests {
         loop {
             let before: Option<String> = pick.clone();
             let given = before.clone();
-            let now = app.world_mut().run_system_once(move |mut commands: Commands, mut sfx: ResMut<Sfx>, mut assets: ResMut<Assets<PcmSound>>, data: Res<nvf_assets::GameData>, settings: Res<SfxSettings>| {
+            let now = app.world_mut().run_system_once(move |mut commands: Commands, mut sfx: ResMut<Sfx>, mut assets: ResMut<Assets<PcmSound>>, mut staged: ResMut<Assets<Staged<PcmSound>>>, stage: Res<Stage>, data: Res<nvf_assets::GameData>, settings: Res<SfxSettings>| {
                 collect_files(&mut sfx, &mut assets);
-                let mut out = Out { commands: &mut commands, assets: &mut assets, settings: &settings, player: None, second: None };
+                let mut out = Out { commands: &mut commands, assets: &mut assets, staged: &mut staged, stage: &stage, settings: &settings, player: None, second: None };
                 let mut pick = given.clone();
                 (one_shot_heard(&mut out, &mut sfx, &data.vfs, takes, None, &mut pick), pick)
             });
@@ -4118,5 +4297,68 @@ mod tests {
         let picked = pick_file(&mut sfx, &vfs, "fx\\takes").unwrap();
         assert!(picked.starts_with("sound\\fx\\takes\\"), "{picked}");
         assert_eq!(pick_file(&mut sfx, &vfs, "fx\\nothing"), None);
+    }
+
+    fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_listeners_frame_is_right_up_and_minus_ahead() {
+        use std::f32::consts::FRAC_PI_2;
+        let eye = [10.0, 20.0, 30.0];
+        let from = |heading: f32, pitch: f32, d: [f32; 3]| listener_frame(eye, heading, pitch, [eye[0] + d[0], eye[1] + d[1], eye[2] + d[2]]).unwrap();
+        // Facing north, level: north is ahead, east is to the right, the sky is up.
+        let (dir, distance) = from(0.0, 0.0, [0.0, 100.0, 0.0]);
+        assert!(near(dir, [0.0, 0.0, -1.0]) && (distance - 100.0).abs() < 1e-3, "{dir:?} {distance}");
+        assert!(near(from(0.0, 0.0, [100.0, 0.0, 0.0]).0, [1.0, 0.0, 0.0]));
+        assert!(near(from(0.0, 0.0, [0.0, 0.0, 100.0]).0, [0.0, 1.0, 0.0]));
+        // Facing east: east is ahead and north is to the left.
+        assert!(near(from(FRAC_PI_2, 0.0, [100.0, 0.0, 0.0]).0, [0.0, 0.0, -1.0]));
+        assert!(near(from(FRAC_PI_2, 0.0, [0.0, 100.0, 0.0]).0, [-1.0, 0.0, 0.0]));
+        // Looking straight up: the sky is ahead and north is under the chin's side of up (down in the head's frame).
+        assert!(near(from(0.0, FRAC_PI_2, [0.0, 0.0, 100.0]).0, [0.0, 0.0, -1.0]));
+        assert!(near(from(0.0, FRAC_PI_2, [0.0, 100.0, 0.0]).0, [0.0, -1.0, 0.0]));
+        // The side a sound is panned to is the side its direction is on.
+        let at = [eye[0] + 300.0, eye[1] + 50.0, eye[2]];
+        assert!(listener_frame(eye, 0.4, 0.0, at).unwrap().0[0] > 0.0 && pan_gains(eye, 0.4, at)[0] < 1.0);
+        assert_eq!(listener_frame(eye, 0.0, 0.0, eye), None);
+        assert_eq!(listener_frame(eye, f32::NAN, 0.0, [0.0; 3]), None);
+    }
+
+    #[test]
+    fn a_closing_sound_is_bent_up_a_parting_one_down_and_a_jump_not_at_all() {
+        let p = Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [0.0, 0.0, -100.0], body_eye: None, body_view: None, placed: None };
+        let pan = Pan::new([1.0, 1.0]);
+        assert_eq!((pan.direction(), pan.world(), pan.bend(), pan.blocked()), (None, None, 1.0, (1.0, f32::INFINITY)));
+        hear(&pan, &p, None, [0.0, 7000.0, 0.0], Some(0.1));
+        assert!(near(pan.direction().unwrap(), [0.0, 0.0, -1.0]));
+        assert_eq!((pan.distance(), pan.world(), pan.bend()), (7000.0, Some([0.0, 7000.0, 0.0]), 1.0));
+        // At rest: exactly 1, so the voice's speed is untouched to the bit.
+        hear(&pan, &p, None, [0.0, 7000.0, 0.0], Some(0.1));
+        assert_eq!(pan.bend(), 1.0);
+        // Closing at a tenth of the speed of sound (2401 units a second).
+        for step in 1..=20 {
+            hear(&pan, &p, None, [0.0, 7000.0 - 240.1 * step as f32, 0.0], Some(0.1));
+        }
+        assert!((pan.bend() - 1.1).abs() < 0.005, "{}", pan.bend());
+        // Parting at the same speed.
+        for step in 1..=20 {
+            hear(&pan, &p, None, [0.0, 2198.0 + 240.1 * step as f32, 0.0], Some(0.1));
+        }
+        assert!((pan.bend() - 0.9).abs() < 0.005, "{}", pan.bend());
+        // No time went by (paused): as it was. A jump: no bend. Doppler off: none.
+        let before = pan.bend();
+        hear(&pan, &p, None, [0.0, 7000.0, 0.0], Some(0.0));
+        assert_eq!(pan.bend(), before);
+        hear(&pan, &p, None, [0.0, 90_000.0, 0.0], Some(0.1));
+        assert_eq!(pan.bend(), 1.0);
+        hear(&pan, &p, None, [0.0, 89_000.0, 0.0], None);
+        assert_eq!(pan.bend(), 1.0);
+        // With a second listener there is no one direction: the sound is panned.
+        let second = SecondListener(Some(Ear { eye: [5000.0, 0.0, 0.0], heading: 0.0 }));
+        hear(&pan, &p, Some(&second), [0.0, 7000.0, 0.0], Some(0.1));
+        assert_eq!((pan.direction(), pan.bend()), (None, 1.0));
+        assert_eq!(pan.world(), Some([0.0, 7000.0, 0.0]));
     }
 }

@@ -231,6 +231,7 @@ crates/
   fnv-ai        AI packages carried out: destinations, navmesh travel, sandboxing, alert states
   fnv-nav       navmeshes: nav graph of a load order, paths, path following
   fnv-combat    weapons, ammo, projectiles, explosions, body parts, damage rules
+  fnv-ballistics-audio  when and from where a passing projectile is heard (shock, pass)
   fnv-voice     dialogue voice files: where a line's sound lives and how long it is
   fnv-font      the interface's bitmap fonts (.fnt)
   fnv-save      NVForever's own save files (design/save-load.md)

@@ -383,6 +383,8 @@ impl Source for IntroDecoder {
     }
 }
 
+impl crate::audio_out::Played for IntroSound {}
+
 impl Decodable for IntroSound {
     type Decoder = IntroDecoder;
     fn decoder(&self) -> IntroDecoder {

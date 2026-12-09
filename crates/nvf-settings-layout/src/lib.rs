@@ -249,7 +249,10 @@ pub const SECTIONS: &[Section] = &[
         ],
     ),
     section("Audio", Some("Volume"), &["volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio"]),
-    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-occlusion"]),
+    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer"]),
+    // The Advanced renderer's own rows (the advanced audio proposal, tier 1), greyed
+    // without it (NEEDS_CHOICE).
+    section("Audio", Some("Acoustics"), &["acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-smoothing", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]),
     // Hold time, Double-tap window and Combo window: the controller's binding kinds
     // (controller.md §2a).
     section("Controls", Some("Input"), &["controls:device", "button-style", "controls:automatic-input", "controls:rumble", "controls:hold-time", "controls:double-tap", "controls:combo-window"]),
@@ -1152,6 +1155,10 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("coop-voice-mic", "coop-voice", "Needs Voice chat."),
     ("coop-voice-volume", "coop-voice", "Needs Voice chat."),
     ("volume-music", "music", "Needs Play Music."),
+    ("acoustics-transmission", "acoustics-occlusion", "Needs Occlusion."),
+    ("acoustics-geometry", "acoustics-occlusion", "Needs Occlusion."),
+    ("acoustics-geometry-cache", "acoustics-geometry", "Needs World Geometry."),
+    ("acoustics-smoothing", "acoustics-occlusion", "Needs Occlusion."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-size", "dynamic-crosshair", "Needs Dynamic Crosshair."),
@@ -1325,6 +1332,15 @@ const FLASHLIGHT_COLOUR_NAMES: &[&str] = &["Warm white", "Cool white", "Amber", 
 /// (`nvf_play::settings::Settings::disabled_status`) and the launcher both go by it.
 pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("vats-slowdown", "vats-style", &["Classic"], "Classic V.A.T.S. only."),
+    ("acoustics-output", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-occlusion", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-transmission", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-geometry", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-geometry-cache", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-smoothing", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-doppler", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("ballistic-acoustics", "audio-renderer", &["Advanced"], "Advanced renderer only."),
+    ("acoustics-max-sources", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     // The drawn crosshair's rows: the arrows are the game's picture (#6663).
     ("crosshair-size", "crosshair-style", &["Cross", "Dot", "Cross and dot", "Circle"], "Not with the Arrows style."),
     ("crosshair-thickness", "crosshair-style", &["Cross", "Cross and dot", "Circle"], "Not with the Dot or Arrows style."),

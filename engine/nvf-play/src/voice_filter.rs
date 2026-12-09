@@ -27,7 +27,7 @@
 //!   high-pass and low-pass sections, the Audio EQ Cookbook's biquads), a mild soft
 //!   saturation ([`DRIVE`]), and a short metallic ring ([`RING_SECONDS`],
 //!   [`RING_FEEDBACK`]) as of a mask's cavity; the level is kept about the same.
-//! - Played by `crate::voice`: a filtered line always goes through `crate::sfx::Panned`
+//! - Played by `crate::voice`: a filtered line always goes through the stage (`crate::audio_stage`)
 //!   (the conversation's at both ears whole), with the filter on.
 
 use fnv_sim::FormId;

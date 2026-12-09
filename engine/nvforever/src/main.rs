@@ -243,6 +243,7 @@ mod pipboy_ready;
 mod player_body;
 mod stealth_field;
 mod stray_commands;
+mod area_look;
 mod post;
 mod quality;
 mod quality_probe;

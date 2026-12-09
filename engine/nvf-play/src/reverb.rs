@@ -142,6 +142,18 @@ pub static PRESETS: [Preset; 30] = [
 /// rooms, halls and passages.
 pub const OUTDOOR: [&str; 8] = ["Alley", "Forest", "City", "Mountains", "Quarry", "Plain", "Parkinglot", "Underwater"];
 
+/// The open air of the advanced renderer, where the data names no open-air environment
+/// (12 of the 14 exterior spaces of FalloutNV.esm store a room's, module notes) [design,
+/// our own numbers, to be tuned by ear; the owner's playtest of 2026-12-08 heard inside
+/// and outside as one]: no room around the sound; one distinct early return, a slap echo
+/// off far ground and walls 0.18 s away, at -600 mB over the room level; and a diffuse
+/// late tail at -1300 mB that dies in 1.4 s, dull and thin, as a shot rolls off across
+/// open ground. Unlike a room it is heard on loud sounds and hardly on quiet ones.
+/// [design: the owner's playtest of 2026-12-09 heard the first numbers (a 2.2 s tail at
+/// +200 mB, the return at -1500 mB) as a hall outside; so the late tail went 15 dB down
+/// and shorter, the early return 9 dB up.]
+pub static OPEN_AIR: Preset = p("Open Air", -1000, -1500, 0.0, 1.4, 0.4, -600, 0.180, -1300, 0.060, 30.0, 100.0, 5000.0);
+
 impl Preset {
     /// One of the [`OUTDOOR`] presets.
     pub fn outdoor(&self) -> bool {
@@ -153,6 +165,40 @@ impl Preset {
 pub fn preset(name: Option<&str>) -> Option<&'static Preset> {
     let name = name?.trim();
     PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+/// Seconds of decay a room has for each metre of its mean free path ([`sized`])
+/// [design, to be tuned by ear; the owner's playtest of 2026-12-09].
+pub const DECAY_PER_METRE: f32 = 0.10;
+/// The shortest decay [`sized`] gives a room, seconds [design].
+pub const SIZED_DECAY_LEAST: f32 = 0.25;
+
+/// `preset` for a room whose mean free path (the average distance from the listener to
+/// the surfaces round them, `crate::room_size`) is `mean_free_metres` [design, to be
+/// tuned by ear; the owner's playtest of 2026-12-09 heard a small saloon ring 1.1 s like a
+/// big space, where a shot in a room should be a short deep boom absorbed quickly]. The
+/// decay is [`DECAY_PER_METRE`] for each metre, at least [`SIZED_DECAY_LEAST`] and never
+/// longer than the data's [design, from Sabine's RT60 ≈ 0.16·V/A with the mean free path
+/// 4V/S, which give RT60 ≈ 0.04·ℓ/ᾱ: 0.10 s a metre is an average absorption of about
+/// 0.4, a furnished room; not a measured fact]. When that takes the decay under 0.8 of the
+/// data's, the room is small: its first return 300 mB stronger (to at most 0), its
+/// reflected highs down to at most -900 mB and its tail's highs at most 0.6 of the decay,
+/// a strong first return and a short, dull, deep tail. A mean free path that is not a
+/// positive number leaves the preset as it is.
+pub fn sized(preset: &Preset, mean_free_metres: f32) -> Preset {
+    if !mean_free_metres.is_finite() || mean_free_metres <= 0.0 {
+        return *preset;
+    }
+    // `max` then `min`, not `clamp`: a preset shorter than the least (Padded Cell's
+    // 0.17 s) keeps its own.
+    let decay_time = (DECAY_PER_METRE * mean_free_metres).max(SIZED_DECAY_LEAST).min(preset.decay_time);
+    let mut out = Preset { decay_time, ..*preset };
+    if decay_time < 0.8 * preset.decay_time {
+        out.reflections = (preset.reflections + 300).min(0).max(preset.reflections);
+        out.room_hf = preset.room_hf.min(-900);
+        out.decay_hf_ratio = preset.decay_hf_ratio.min(0.6);
+    }
+    out
 }
 
 /// The comb lengths in samples at 44.1 kHz [design: Freeverb's tuning].
@@ -392,9 +438,28 @@ impl Reverb {
         (out[0], out[1])
     }
 
+    /// The reflected sound only for one frame sent into the room: a shared room's
+    /// (`crate::room_bus`), whose dry sound is played by the voices themselves.
+    pub(crate) fn wet_only(&mut self, feed: f32) -> (f32, f32) {
+        self.wet(feed)
+    }
+
+    /// Frames the room rings after its input ends.
+    pub(crate) fn tail_frames(&self) -> usize {
+        self.tail
+    }
+
     /// One frame: the dry frame with its reflections and reverb.
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let (wl, wr) = self.wet(0.5 * (l + r) * self.send);
+        (l + wl, r + wr)
+    }
+
+    /// One frame whose reflections and reverb come from `feed` (one channel) in place of
+    /// the dry frame's own mix: for a renderer that sends something other than what is
+    /// heard directly into the room (`audio_stage`'s advanced voice).
+    pub fn process_fed(&mut self, l: f32, r: f32, feed: f32) -> (f32, f32) {
+        let (wl, wr) = self.wet(feed * self.send);
         (l + wl, r + wr)
     }
 
@@ -442,7 +507,15 @@ pub struct RoomReverb {
     pub heard: std::collections::BTreeSet<&'static str>,
 }
 
-fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, places: Option<Res<AudioPlaces>>, player: Option<Res<Player>>, sfx: Option<ResMut<Sfx>>) {
+pub(crate) fn follow(
+    mut room: ResMut<RoomReverb>,
+    d: Res<PlayWorld>,
+    loc: Res<Location>,
+    places: Option<Res<AudioPlaces>>,
+    player: Option<Res<Player>>,
+    sfx: Option<ResMut<Sfx>>,
+    stage: Option<Res<crate::audio_stage::Stage>>,
+) {
     let (Some(places), Some(player), Some(mut sfx)) = (places, player, sfx) else { return };
     let cell = cell_at(&d, &loc, player.eye());
     if cell == room.cell {
@@ -456,7 +529,9 @@ fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, p
     let aspc = space.and_then(|s| places.forms.spaces.get(&s));
     let named = aspc.and_then(|a| preset(a.environment.as_deref()));
     let outside = loc.interior.is_none();
-    let preset = named.filter(|p| !outside || p.outdoor());
+    // The advanced renderer has an open air of its own where the data has none.
+    let advanced = stage.is_some_and(|s| s.kind() == crate::audio_stage::StageKind::Advanced);
+    let preset = open_air(named.filter(|p| !outside || p.outdoor()), outside, advanced);
     room.space = space;
     room.outside = outside;
     room.preset = preset;
@@ -475,11 +550,18 @@ fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, p
         aspc.map_or_else(|| "none".to_string(), |a| format!("{} ({:08X})", a.edid.as_deref().unwrap_or("?"), a.form_id)),
         aspc.and_then(|a| a.environment.as_deref()).unwrap_or("-"),
         match (preset, named) {
+            (Some(p), Some(n)) if p.name != n.name => "Open Air (a room's environment outside; the advanced renderer's own)",
             (Some(p), _) => p.name,
             (None, Some(_)) => "no reverb (a room's environment outside)",
             (None, None) => "no reverb",
         }
     );
+}
+
+/// The environment played: the data's (`named`, already without a room's outside), or
+/// outside under the advanced renderer [`OPEN_AIR`] where the data has none.
+pub fn open_air(named: Option<&'static Preset>, outside: bool, advanced: bool) -> Option<&'static Preset> {
+    named.or((outside && advanced).then_some(&OPEN_AIR))
 }
 
 fn report(mut exit: MessageReader<AppExit>, room: Res<RoomReverb>, sfx: Option<Res<Sfx>>, voice: Option<Res<crate::voice::VoiceState>>) {
@@ -505,6 +587,42 @@ pub(crate) fn build(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_the_advanced_renderer_has_an_open_air_of_its_own() {
+        let (room, plain) = (preset(Some("Small Room")), preset(Some("Plain")));
+        assert_eq!(open_air(None, true, true).map(|p| p.name), Some("Open Air"));
+        assert_eq!(open_air(None, true, false), None, "the vanilla renderer stays dry outside");
+        assert_eq!(open_air(None, false, true), None, "a room with no environment stays dry");
+        assert_eq!(open_air(plain, true, true), plain, "the data's open air is kept");
+        assert_eq!(open_air(room, false, true), room);
+        // A late first return and a thin, dull tail longer than a small room's.
+        let small = room.unwrap();
+        assert!(OPEN_AIR.reflections_delay > 10.0 * small.reflections_delay && OPEN_AIR.decay_time > small.decay_time && OPEN_AIR.decay_hf_ratio < small.decay_hf_ratio);
+        assert!(!OPEN_AIR.outdoor() || OPEN_AIR.name == "Open Air");
+    }
+
+    #[test]
+    fn a_small_room_is_short_dull_and_deep() {
+        let small = preset(Some("Small Room")).unwrap();
+        assert_eq!(small.decay_time, 1.10);
+        // A saloon 4.5 m round the listener: a short tail, a strong first return, dull.
+        let s = sized(small, 4.5);
+        assert!((s.decay_time - 0.45).abs() < 1e-5, "{}", s.decay_time);
+        assert_eq!((s.reflections, s.room_hf, s.decay_hf_ratio), (-100, -900, 0.6));
+        assert_eq!((s.name, s.reverb, s.reflections_delay), (small.name, small.reverb, small.reflections_delay));
+        // A space as big as the data's room, or bigger: the data's.
+        assert_eq!(sized(small, 50.0), *small);
+        // A cupboard: the least decay.
+        assert!((sized(small, 0.5).decay_time - SIZED_DECAY_LEAST).abs() < 1e-6);
+        // No measure: the data's.
+        for m in [f32::NAN, f32::INFINITY, 0.0, -3.0] {
+            assert_eq!(sized(small, m), *small, "{m}");
+        }
+        // A preset shorter than the least keeps its own decay.
+        let padded = preset(Some("Padded Cell")).unwrap();
+        assert_eq!(sized(padded, 0.5).decay_time, padded.decay_time);
+    }
 
     #[test]
     fn presets_by_name() {

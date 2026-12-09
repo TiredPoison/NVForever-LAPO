@@ -1389,6 +1389,11 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   line, as Reverb does for world sounds. Conversations stay dry.
 - Registered in `engine/nvf-play/src/audio_out.rs`
 
+### `sound-distance`: Distance sound
+
+- On the page: Far sounds arrive late, as sound travels, and lose their highs. NVForever's
+  own, not the original's. Off by default.
+
 ### `sound-occlusion`: Sound occlusion
 
 - On the page: Sounds behind walls, floors and closed doors are quieter and duller, as if
@@ -1396,6 +1401,106 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - Off by default.
 - Command-line switches: `--sound-occlusion`
 - Registered in `engine/nvf-play/src/audio_out.rs`
+
+### `audio-renderer`: Audio renderer
+
+- On the page: How sounds at a place are rendered. Advanced places them all round you and
+  hears walls; it is still being built. Takes effect at the next start.
+- In full: [design] A list: Vanilla (the default) or Advanced. Vanilla is the renderer
+  NVForever has always had. Advanced is the one being built beside it: it brings each sound
+  to the output's rate and plays it at its speed itself, places a sound through an HRTF when
+  the library is there (`phonon.dll` beside the executable, or the file `NVF_PHONON` names;
+  without it the sound is panned as in Vanilla and the log says so), makes a sound behind a
+  wall quieter and duller, and bends a sound's pitch as you and it close or part. Its own
+  rows are under Acoustics. Read once at the start; if Advanced cannot start, the run plays
+  Vanilla and says so in the log (`audio stage:`). The test aid `NVF_AUDIO_RENDERER`
+  (`vanilla` or `advanced`) overrides the saved row for a run; `NVF_AUDIO_CUES` (a comma
+  list of `behind`, `room`, `distance`, or `none`) names the environmental cues of a run.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+## Audio › Acoustics
+
+### `acoustics-output`: Output
+
+- On the page: Headphones places sounds all round you (HRTF). Speakers uses plain left and
+  right.
+- In full: [design] A list: Headphones (the default) or Speakers. Needs the Advanced
+  renderer. Taken up by the sounds that start after a change.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-occlusion`: Occlusion
+
+- On the page: Walls and closed doors between you and a sound make it quieter.
+- In full: [design] Needs the Advanced renderer. A few sounds a frame are looked at with a
+  ray from your eye; a sound with the world's fixed geometry in the way drops in level and
+  loses its highs (`engine/nvf-play/src/audio_occlusion.rs`). Spoken lines are left alone.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-transmission`: Wall materials
+
+- On the page: A blocked sound still comes through, duller, by what the wall is made of.
+  Off: every wall sounds the same.
+- In full: [design] Needs Occlusion. The level and dullness come from the collision
+  material of what the ray hit, by a table of NVForever's own.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-geometry`: World geometry
+
+- On the page: Works out what hides a sound from the shapes of the world round you: a sound
+  going behind an edge fades. Needs the Steam Audio library; uses more of the processor.
+- In full: [design] Off by default. Needs Occlusion and the library (`phonon.dll`). Each
+  cell's still collision is made into triangles where the cell is prepared (the loader
+  thread) and built into an acoustic scene on a thread of its own, a square of the world at a
+  time; doors are meshes of their own, out of the scene while they move. The scene works out
+  how much of each of the 64 nearest sounds within 7,000 units is in view (32 lines a sound)
+  and what the surfaces in the way let through (`engine/nvf-play/src/audio_geometry.rs`). The
+  rays still say where a blocked sound is heard from, and answer alone for what the scene
+  does not.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-geometry-cache`: Geometry cache
+
+- On the page: Keeps what World geometry works out of each place on disk, so a place seen
+  before is ready sooner. The size is what is kept now. Off keeps what is there and adds
+  nothing.
+- In full: [design] A list of two, On by default; each choice shows the megabytes on disk
+  now. Needs World geometry. A square's mesh is kept as the library saves it, named by a hash
+  of what it was made from and checked whole before it is read, in `<cache>\acoustics` of the
+  run's home; at most 512 MB, the oldest deleted first. Made from the game's data, so it
+  stays on the player's machine.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-smoothing`: Occlusion smoothing
+
+- On the page: How long a sound takes to fade as it goes behind something or comes out. Short
+  follows quickly and can sound abrupt; long is gentle and lags.
+- In full: [design] A slider, 20 to 500 ms in steps of 10; 150 ms by default. Needs
+  Occlusion. Playing sounds follow a change at once.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-doppler`: Doppler
+
+- On the page: Moving things change pitch as they pass.
+- In full: [design] Needs the Advanced renderer. The pitch of a sound at a place follows
+  how fast you and it close or part.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `ballistic-acoustics`: Bullet cracks
+
+- On the page: Fast bullets crack as they pass, before the shot is heard. Slower ones keep
+  the game's own pass-by sound, which real bullets do not make.
+- In full: [design] Needs the Advanced renderer. A bullet the data flags Supersonic and
+  that flies faster than sound is heard from the point of its path its shock left, when the
+  shock arrives (`crates/fnv-ballistics-audio`); the sound is the projectile's own. Not
+  with BulletSnap installed, which keeps playing its own sounds its own way. Off: the
+  original's rule, the sound at the nearest point of the path.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
+
+### `acoustics-max-sources`: Placed sounds
+
+- On the page: The most sounds placed with the HRTF at once. The rest play plainly.
+- In full: [design] A list: 16, 32 (the default), 48 or 64. Needs the Advanced renderer.
+- Registered in `engine/nvf-play/src/audio_stage.rs`
 
 ## Controls › Input
 

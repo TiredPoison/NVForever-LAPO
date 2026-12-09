@@ -62,7 +62,7 @@
 //!   SetGlobalTimeMultiplier changes the same sounds by its multiplier unless it asked
 //!   for sound unchanged (`script::time_multiplier`).
 //! - Spatial `PlaybackSettings` (Bevy's `SpatialAudioSink`) are not built: NVForever pans
-//!   its own sounds (`sfx::Panned`); a spatial request plays plain, with a warning.
+//!   its own sounds (`crate::audio_stage`); a spatial request plays plain, with a warning.
 //! - **The mix bus** ([`MixBus`], #2217) [design]: the run-long mixer on its way to the
 //!   device (or to the drain without one) goes through one bus, kept with its state for
 //!   the whole run (a reopened device taps the same bus). It measures the summed mix: the
@@ -109,7 +109,10 @@
 //! after it, K the stereo frames it played below unity gain), then `audio output: the
 //! device got X s, peak P` (what the taps handed the output devices, measured where it
 //! leaves the game, after the mute aid: `(muted: NVF_PLAY_TEST_MUTE)` and a peak of 0 with
-//! it). The stop counts are told by `crate::sfx`'s report (`sfx hard stops: …`).
+//! it), then `audio pull: N pulls, worst W ms, 99% under P ms, L over their block's time`
+//! (how long each pull took, waiting for the mix bus's lock included: W the longest, P the
+//! time 99% of pulls came under, and L the pulls that took longer than their block's own
+//! time). The stop counts are told by `crate::sfx`'s report (`sfx hard stops: …`).
 //!
 //! Test aids (no effect unless set):
 //! - `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
@@ -129,6 +132,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::audio_stage::StageSpeed;
 use bevy::asset::Asset;
 use bevy::audio::{
     AudioLoader, AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, Decodable, GlobalVolume, PlaybackMode,
@@ -142,7 +146,7 @@ use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 /// How often the watcher looks at the default device (and, with none open, tries to open one).
 pub const POLL: Duration = Duration::from_secs(1);
 /// The run-long mixer's format.
-const RATE: u32 = 48_000;
+pub(crate) const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// Samples the device tap takes from the mixer per lock (an even number keeps the channels
 /// in step).
@@ -620,6 +624,19 @@ pub fn register_settings(app: &mut App) {
         add_setting(
             app,
             Setting {
+                key: "sound-distance",
+                group: GROUP_SOUND,
+                label: "Distance sound",
+                note: "Far sounds arrive late, as sound travels, and lose their highs. NVForever's own, not the original's. Off by default.",
+                switches: "",
+                get: |w| w.resource::<crate::sfx::SfxSettings>().distance,
+                set: |w, on| w.resource_mut::<crate::sfx::SfxSettings>().distance = on,
+                slider: None,
+            },
+        );
+        add_setting(
+            app,
+            Setting {
                 key: "reverb",
                 group: GROUP_SOUND,
                 label: "Reverb",
@@ -643,6 +660,9 @@ pub fn register_settings(app: &mut App) {
                 slider: None,
             },
         );
+    }
+    if app.world().contains_resource::<crate::audio_stage::Stage>() {
+        crate::audio_stage::register_settings(app, GROUP_SOUND);
     }
     if app.world().contains_resource::<crate::voice::VoiceSettings>() {
         add_setting(
@@ -712,13 +732,20 @@ impl AudioOut {
     pub(crate) fn drain(&self, samples: usize) {
         pull(&self.bus, &self.stats, samples, |_| {});
     }
+
+    /// [`AudioOut::drain`], every sample taken added to `out` (interleaved stereo): the
+    /// tests' ear on what the output plays (`crate::audio_parity`).
+    #[cfg(test)]
+    pub(crate) fn drain_into(&self, samples: usize, out: &mut Vec<f32>) {
+        pull(&self.bus, &self.stats, samples, |s| out.push(s));
+    }
 }
 
 /// The output without a device or watcher (the tests' [`AudioOutPlugin`]): the
 /// `AudioPlayer<T>` sounds play into the mixer (their `Assets<T>` already there), and
 /// [`AudioOut::drain`] takes them on.
 #[cfg(test)]
-pub(crate) fn test_output<T: Decodable + Asset>(app: &mut App) {
+pub(crate) fn test_output<T: Played>(app: &mut App) {
     let volumes = SoundVolumes::default();
     let (out, rx) = AudioOut::new(&volumes);
     // The watcher's line goes nowhere; dropping its end only makes a reopen a no-op.
@@ -730,6 +757,12 @@ pub(crate) fn test_output<T: Decodable + Asset>(app: &mut App) {
         .init_resource::<SoundStops>()
         .add_systems(PostUpdate, follow_sound_speed.before(AudioOutSystems))
         .add_systems(PostUpdate, (play_queued::<T>, cleanup_finished::<T>).in_set(AudioOutSystems));
+}
+
+/// Another kind of sound into the output [`test_output`] made (its `Assets<T>` there).
+#[cfg(test)]
+pub(crate) fn test_output_also<T: Played>(app: &mut App) {
+    app.add_systems(PostUpdate, (play_queued::<T>, cleanup_finished::<T>).in_set(AudioOutSystems));
 }
 
 enum Command {
@@ -809,6 +842,48 @@ struct Stats {
     /// them (bits as the peaks above), after the mute aid.
     handed: AtomicU64,
     handed_peak: AtomicU32,
+    /// How many pulls ran and how long they took: the count, the longest in nanoseconds,
+    /// the pulls slower than their own block (`(n / CHANNELS) / RATE`), and the counts by
+    /// [`pull_bucket`] (microseconds, powers of two).
+    pulls: AtomicU64,
+    pull_max_ns: AtomicU64,
+    pull_late: AtomicU64,
+    pull_hist: [AtomicU64; PULL_BUCKETS],
+}
+
+/// How many microsecond buckets a pull's time is counted in: bucket 0 is below 1 µs,
+/// bucket `k` is `[2^(k-1), 2^k)` µs, and the last catches everything longer.
+const PULL_BUCKETS: usize = 24;
+
+/// The [`Stats`] bucket for a pull that took `ns` nanoseconds: 0 below 1 µs, else the
+/// smallest `k` with the microseconds below `2^k`, the last bucket catching the rest.
+fn pull_bucket(ns: u64) -> usize {
+    if ns < 1_000 {
+        return 0;
+    }
+    let us = ns / 1_000;
+    let k = 64 - us.leading_zeros();
+    (k as usize).min(PULL_BUCKETS - 1)
+}
+
+/// The time in microseconds that `percent` of pulls came under, from their [`Stats`]
+/// buckets: 0 when nothing was pulled, else the upper bound of the bucket where the
+/// running count first reaches `percent` of the total.
+fn pull_percentile(counts: &[u64], percent: f64) -> u64 {
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let target = percent * total as f64 / 100.0;
+    let mut seen = 0u64;
+    for (k, &count) in counts.iter().enumerate() {
+        seen += count;
+        if seen as f64 >= target {
+            return 1u64 << k;
+        }
+    }
+    // Only a rounding of `target` above the total gets here: the last bucket's bound.
+    1u64 << counts.len().saturating_sub(1)
 }
 
 impl Stats {
@@ -1369,6 +1444,7 @@ impl Plugin for AudioOutPlugin {
             .init_resource::<SoundStops>()
             .add_systems(Update, test_reopen)
             .add_systems(PostUpdate, (follow_sound_speed, follow_split_sound.run_if(resource_exists::<SplitSound>)).before(AudioOutSystems))
+            .add_systems(PostUpdate, follow_stage_levels.after(AudioOutSystems))
             .add_systems(Last, report)
             .add_audio_source::<AudioSource>()
             .init_asset_loader::<AudioLoader>();
@@ -1411,15 +1487,36 @@ struct DespawnWhenDone;
 #[derive(Component)]
 struct RemoveWhenDone;
 
+/// A kind of sound the output plays: a [`Decodable`] asset, which may be one whose stage
+/// plays it at its speed itself (`crate::audio_stage`), and then says so here.
+pub trait Played: Decodable + Asset {
+    /// The speed the output keeps current for this playing, when its stage owns its
+    /// speed: its sink then plays at 1. `None`: the sink plays it at its speed.
+    fn stage_speed(&self) -> Option<StageSpeed> {
+        None
+    }
+}
+
+impl Played for AudioSource {}
+
 /// Registers a [`Decodable`] asset type so its `AudioPlayer<T>` entities play through
 /// [`AudioOut`] (the replacement for `bevy::audio::AddAudioSource`).
 pub trait AddAudioSource {
-    fn add_audio_source<T: Decodable + Asset>(&mut self) -> &mut Self;
+    fn add_audio_source<T: Played>(&mut self) -> &mut Self;
 }
 
+/// `T`'s sounds are already taken up by the output: two modules may play one kind (a
+/// `Staged<PcmSound>` is an effect's and a cut cry's), and its systems must run once.
+#[derive(Resource)]
+struct SourceAdded<T>(std::marker::PhantomData<fn() -> T>);
+
 impl AddAudioSource for App {
-    fn add_audio_source<T: Decodable + Asset>(&mut self) -> &mut Self {
-        self.init_asset::<T>()
+    fn add_audio_source<T: Played>(&mut self) -> &mut Self {
+        if self.world().contains_resource::<SourceAdded<T>>() {
+            return self;
+        }
+        self.insert_resource(SourceAdded::<T>(std::marker::PhantomData))
+            .init_asset::<T>()
             .add_systems(PostUpdate, (play_queued::<T>, cleanup_finished::<T>).in_set(AudioOutSystems))
     }
 }
@@ -1427,7 +1524,7 @@ impl AddAudioSource for App {
 /// Starts every `AudioPlayer<T>` without a sink whose asset has loaded (as Bevy's
 /// `play_queued_audio_system`, plain sinks only).
 #[allow(clippy::type_complexity)]
-fn play_queued<T: Decodable + Asset>(
+fn play_queued<T: Played>(
     out: Option<Res<AudioOut>>,
     sources: Res<Assets<T>>,
     (global, split): (Res<GlobalVolume>, Option<Res<SplitSound>>),
@@ -1455,7 +1552,19 @@ fn play_queued<T: Decodable + Asset>(
         };
         let sink = Player::connect_new(out.category_mixer(category.copied().unwrap_or_default()));
         let speed = settings.speed * speed_factor(slow.0, category.copied().unwrap_or_default(), keeps);
-        let control = StopControl::new(speed);
+        // A voice whose stage plays it at its speed (`crate::audio_stage`): the stage is
+        // told the speed, and the sink, and the stop's fade with it, go at 1.
+        let stage_speed = source.stage_speed();
+        let sink_speed = match &stage_speed {
+            Some(s) => {
+                s.set(speed);
+                // Before its first sample is pulled (the mute, if any, follows below).
+                s.set_level(settings.volume.to_linear() * global.volume.to_linear());
+                1.0
+            }
+            None => speed,
+        };
+        let control = StopControl::new(sink_speed);
         // The whole sound, its repeat included, goes through the declick (a stop inside
         // the repeat would let the repeat start it again).
         let looped = matches!(settings.mode, PlaybackMode::Loop);
@@ -1473,9 +1582,12 @@ fn play_queued<T: Decodable + Asset>(
         if settings.muted || SplitSound::mutes(split.as_deref(), keeps, own_conversation) {
             sink.mute();
         }
-        sink.set_speed(speed);
+        sink.set_speed(sink_speed);
         // A volume that is not a number would reach the mix after the guard: silence.
         sink.set_volume(Volume::Linear(Some(settings.volume.to_linear() * global.volume.to_linear()).filter(|v| v.is_finite()).unwrap_or(0.0)));
+        if let Some(s) = &stage_speed {
+            s.set_level(if sink.is_muted() { 0.0 } else { sink.volume().to_linear() });
+        }
         if settings.paused {
             sink.pause();
         }
@@ -1485,6 +1597,9 @@ fn play_queued<T: Decodable + Asset>(
             PlaybackMode::Despawn => e.insert((sink, control, DespawnWhenDone)),
             PlaybackMode::Remove => e.insert((sink, control, RemoveWhenDone)),
         };
+        if let Some(s) = stage_speed {
+            e.insert(s);
+        }
     }
 }
 
@@ -1523,7 +1638,7 @@ fn speed_factor(slow: f32, category: SoundCategory, keeps: bool) -> f32 {
 #[allow(clippy::type_complexity)]
 fn follow_sound_speed(
     slow: Res<SoundSpeed>,
-    sinks: Query<(&AudioSink, &PlaybackSettings, Option<&SoundCategory>, Has<KeepsSpeed>, Option<&StopControl>)>,
+    sinks: Query<(&AudioSink, &PlaybackSettings, Option<&SoundCategory>, Has<KeepsSpeed>, Option<&StopControl>, Option<&StageSpeed>)>,
     mut told: Local<Option<f32>>,
 ) {
     if !slow.is_changed() {
@@ -1536,8 +1651,13 @@ fn follow_sound_speed(
     if slowed(before) != slowed(slow.0) {
         info!("sound speed: {before:.2} -> {:.2}", slow.0);
     }
-    for (sink, settings, category, keeps, control) in &sinks {
+    for (sink, settings, category, keeps, control, stage_speed) in &sinks {
         let speed = settings.speed * speed_factor(slow.0, category.copied().unwrap_or_default(), keeps);
+        // Its stage plays it at its speed: the sink and the fade stay at 1.
+        if let Some(s) = stage_speed {
+            s.set(speed);
+            continue;
+        }
         sink.set_speed(speed);
         // The fade of a stopped sound follows its speed.
         if let Some(c) = control {
@@ -1546,11 +1666,19 @@ fn follow_sound_speed(
     }
 }
 
+/// A voice whose stage sends into the shared room (`crate::room_bus`) is told the level
+/// its sink plays it at, whoever changed it (a fade, a loop's share, a mute).
+fn follow_stage_levels(sinks: Query<(&AudioSink, &StageSpeed)>) {
+    for (sink, stage) in &sinks {
+        stage.set_level(if sink.is_muted() { 0.0 } else { sink.volume().to_linear() });
+    }
+}
+
 /// Despawns (or strips) finished `Despawn` (`Remove`) sounds, as Bevy's
 /// `cleanup_finished_audio`, and despawns the [`Retiring`] ones whose fade has ended,
 /// whatever their mode (counted as completed declicks).
 #[allow(clippy::type_complexity)]
-fn cleanup_finished<T: Decodable + Asset>(
+fn cleanup_finished<T: Played>(
     mut commands: Commands,
     despawn: Query<(Entity, &AudioSink), (With<DespawnWhenDone>, With<AudioPlayer<T>>, Without<Retiring>)>,
     remove: Query<(Entity, &AudioSink), (With<RemoveWhenDone>, With<AudioPlayer<T>>, Without<Retiring>)>,
@@ -1641,8 +1769,17 @@ impl Source for Tap {
 /// tap and the drain without a device alike, so both are measured the same way. The
 /// block's measurements are published once, after the lock is let go.
 fn pull(shared: &Mutex<MixBus>, stats: &Stats, n: usize, each: impl FnMut(f32)) {
+    let start = Instant::now();
     let mut meter = Meter::default();
     shared.lock().unwrap_or_else(|e| e.into_inner()).fill(n, &mut meter, each);
+    let elapsed_ns = start.elapsed().as_nanos() as u64;
+    stats.pulls.fetch_add(1, Ordering::Relaxed);
+    stats.pull_max_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+    stats.pull_hist[pull_bucket(elapsed_ns)].fetch_add(1, Ordering::Relaxed);
+    let block_ns = (n / CHANNELS as usize) as u64 * 1_000_000_000 / RATE as u64;
+    if elapsed_ns > block_ns {
+        stats.pull_late.fetch_add(1, Ordering::Relaxed);
+    }
     stats.frames.fetch_add((n / CHANNELS as usize) as u64, Ordering::Relaxed);
     stats.publish(&meter);
 }
@@ -1826,6 +1963,14 @@ fn report(mut exit: MessageReader<AppExit>, out: Res<AudioOut>, volumes: Res<Sou
             (handed / CHANNELS as u64) as f64 / RATE as f64,
             f32::from_bits(s.handed_peak.load(Ordering::Relaxed)),
             if out.muted { " (muted: NVF_PLAY_TEST_MUTE)" } else { "" }
+        );
+        let counts: [u64; PULL_BUCKETS] = std::array::from_fn(|k| s.pull_hist[k].load(Ordering::Relaxed));
+        info!(
+            "audio pull: {} pulls, worst {:.3} ms, 99% under {:.3} ms, {} over their block's time",
+            s.pulls.load(Ordering::Relaxed),
+            s.pull_max_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            pull_percentile(&counts, 99.0) as f64 / 1_000.0,
+            s.pull_late.load(Ordering::Relaxed),
         );
     }
 }
@@ -2509,5 +2654,38 @@ mod tests {
         }
         let rest: Vec<f32> = g2.collect();
         assert_eq!(rest, vec![0.75; 7]);
+    }
+
+    #[test]
+    fn pull_bucket_splits_microseconds_by_powers_of_two() {
+        assert_eq!(pull_bucket(0), 0, "no time is below 1 µs");
+        assert_eq!(pull_bucket(999), 0);
+        assert_eq!(pull_bucket(1_000), 1, "1 µs itself starts bucket 1");
+        assert_eq!(pull_bucket(1_999), 1);
+        assert_eq!(pull_bucket(2_000), 2, "2 µs starts bucket 2");
+        assert_eq!(pull_bucket(u64::MAX), PULL_BUCKETS - 1, "the last bucket catches everything longer");
+    }
+
+    #[test]
+    fn pull_percentile_reads_the_bucket_the_count_reaches() {
+        assert_eq!(pull_percentile(&[], 99.0), 0, "no pulls: no time to report");
+        assert_eq!(pull_percentile(&[0; PULL_BUCKETS], 99.0), 0);
+        let mut one = [0u64; PULL_BUCKETS];
+        one[3] = 10;
+        assert_eq!(pull_percentile(&one, 99.0), 8, "one bucket: its own upper bound, 2^3 µs");
+        // 99 pulls in bucket 2 and 1 in bucket 7: 99% still ends in bucket 2, 100% in bucket 7.
+        let mut split = [0u64; PULL_BUCKETS];
+        split[2] = 99;
+        split[7] = 1;
+        assert_eq!(pull_percentile(&split, 99.0), 4, "the running count reaches 99 of 100 in bucket 2");
+        assert_eq!(pull_percentile(&split, 100.0), 128, "all of them reach bucket 7");
+    }
+
+    #[test]
+    fn every_pull_is_counted() {
+        let (bus, stats) = (bus_of(&known_mix()), Stats::default());
+        pull(&bus, &stats, 8, |_| {});
+        pull(&bus, &stats, 8, |_| {});
+        assert_eq!(stats.pulls.load(Ordering::Relaxed), 2);
     }
 }

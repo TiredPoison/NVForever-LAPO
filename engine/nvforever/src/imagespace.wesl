@@ -40,6 +40,18 @@ struct Grade {
     // Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     // y night-vision grade intensity (0..1).
     codemod: vec4<f32>,
+    // The part of the scene depth the main passes drew into (imagespace.rs).
+    depth_part: vec4<f32>,
+    // The area's look (area_look.rs). The tone step: the gain, the power before, the
+    // exposure, the power after; the shoulder's steepness, ceiling and start, and whether
+    // there is a tone step. Image Adjust: the dark colour and the saturation; the light
+    // colour and the strength; the brightness, the contrast, how much of the look is shown
+    // and whether there is a look (0: none).
+    look_scene: vec4<f32>,
+    look_tone: vec4<f32>,
+    look_dark: vec4<f32>,
+    look_light: vec4<f32>,
+    look_misc: vec4<f32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -70,6 +82,32 @@ const VATS_VIGNETTE: f32 = 0.35;
 // the fade) still cover it.
 const SCREEN_MARK: f32 = 0.25;
 
+// The area's look (area_look.rs; docs/spec-notes/nvr-compat.md §3 and §4) on a display
+// value: a tone step (a gain, a power, an exposure, a shoulder on the luminance, a power
+// back), then a split tone in linear light mixed in by a strength, and a contrast about the
+// middle.
+fn area_look(c0: vec3<f32>) -> vec3<f32> {
+    let weights = vec3(0.2126, 0.7152, 0.0722);
+    var c = c0;
+    if grade.look_tone.w > 0.5 {
+        var x = pow(max(c * grade.look_scene.x, vec3(0.0)), vec3(grade.look_scene.y)) * grade.look_scene.z;
+        let l = dot(x, weights);
+        let start = grade.look_tone.z;
+        if l > start {
+            let span = max(grade.look_tone.y - start, 0.0001);
+            x = x * ((start + span * (1.0 - exp(-grade.look_tone.x * (l - start) / span))) / l);
+        }
+        c = pow(max(x, vec3(0.0)), vec3(grade.look_scene.w));
+    }
+    let grey = dot(c, weights);
+    var a = pow(max(mix(vec3(grey), c, grade.look_dark.a), vec3(0.0)), vec3(2.2));
+    let rise = smoothstep(vec3(0.0), vec3(1.0), a);
+    let toned = ((vec3(1.0) - rise) * a * grade.look_dark.rgb + rise * a * grade.look_light.rgb) * grade.look_misc.x;
+    a = mix(a, toned, grade.look_light.a);
+    c = pow(max(a, vec3(0.0)), vec3(1.0 / 2.2));
+    c = mix(c, (c - vec3(0.5)) * grade.look_misc.y + vec3(0.5), grade.look_light.a);
+    return max(mix(c0, c, grade.look_misc.z), vec3(0.0));
+}
 fn to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3(0.0031308));
 }
@@ -150,6 +188,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let has_excess = any(excess > vec3(0.0));
     let marked = abs(src.a - SCREEN_MARK) < 0.02;
     if !marked {
+        if grade.look_misc.w > 0.0 {
+            // The area's look, under the game's own grade. Light above 1 (HDR output) is
+            // scaled as white is.
+            c = area_look(c);
+            excess = excess * dot(area_look(vec3(1.0)), vec3(0.2126, 0.7152, 0.0722));
+        }
         let lum = dot(c, vec3(0.2125, 0.7154, 0.0721));
         c = mix(vec3(lum), c, grade.saturation);
         c = mix(c, lum * grade.tint.rgb, grade.tint.a);

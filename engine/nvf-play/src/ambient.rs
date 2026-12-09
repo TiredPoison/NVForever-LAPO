@@ -19,7 +19,7 @@
 //!   that sound at that place [design], following it as it moves.
 //! - Loops are decoded as they play (WAV or Ogg Vorbis, [`LayeredMusic`] with one file),
 //!   so a long one costs no more memory than its file. Placed loops are panned
-//!   ([`crate::sfx::Panned`], as the sound effects are, their gains eased over
+//!   (`crate::audio_stage`, as the sound effects are, their gains eased over
 //!   [`crate::sfx::PAN_EASE`]), the background loop is not.
 //! - The Esc pause menu, a loading screen and the poker table (`crate::poker`) hold the
 //!   loops; other menus do not [design].
@@ -51,7 +51,8 @@
 use crate::music::{cell_at, game_hour, AudioPlaces, LayeredMusic, Space};
 use crate::pause::Paused;
 use crate::player::Player;
-use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_pan, one_shot_heard, resolve, static_gain, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
+use crate::audio_stage::{Stage, Staged, Voice, VoiceSpec};
+use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, one_shot_heard, resolve, static_gain, OneShotNow, Out, Pan, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
 use crate::sim::SimState;
 use crate::sound_cover::SoundCover;
 use crate::sound_grid::FixedGrid;
@@ -242,21 +243,32 @@ fn start_loop(commands: &mut Commands, amb: &mut Ambient, sfx: &mut Sfx, setting
     debug!("ambient: {name} {path} loops");
     let speed = (1.0 + s.frequency_adjust_percent / 100.0).clamp(0.25, 4.0);
     let playback = PlaybackSettings::DESPAWN.with_speed(speed);
-    let entity = match &pan {
+    // A placed loop sounds in the room it is heard in (crate::reverb); a background loop
+    // is flat and dry, so nothing is done to it.
+    let spec = match &pan {
         Some(pan) => {
-            // A placed loop sounds in the room it is heard in (crate::reverb).
             let reverb = crate::reverb::for_sound(sfx.room_reverb, settings, &s);
             sfx.reverbed += reverb.is_some() as u32;
             sfx.reverb_send_sum += reverb.map_or(0.0, |r| r.send);
-            commands.spawn((AudioPlayer::<Panned<LayeredMusic>>(assets.1.add(Panned { inner: music, pan: pan.clone(), reverb, voice_filter: false, intercom_eq: false })), playback, AmbientSound)).id()
+            // Its category (none is set on the entity: the default's): where the run has
+            // a shared room (`crate::room_bus`) the loop sends into it.
+            VoiceSpec { reverb, category: Some(crate::audio_out::SoundCategory::default()), ..VoiceSpec::point(pan.clone()) }
         }
-        None => commands.spawn((AudioPlayer::<LayeredMusic>(assets.0.add(music)), playback, AmbientSound)).id(),
+        None => VoiceSpec::flat(),
     };
+    let entity = match assets.2.stage(&spec, music) {
+        Voice::Staged(staged) => commands.spawn((AudioPlayer::<Staged<LayeredMusic>>(assets.1.add(staged)), playback, AmbientSound)).id(),
+        Voice::Untouched(music) => commands.spawn((AudioPlayer::<LayeredMusic>(assets.0.add(music)), playback, AmbientSound)).id(),
+    };
+    if let Some(pan) = &pan {
+        commands.entity(entity).insert(crate::audio_occlusion::Blockable(pan.clone()));
+    }
     Some((Playing { entity, level, pan }, static_gain(&s)))
 }
 
-/// The loops' stream assets: as they are (background loops) and panned (placed ones).
-pub(crate) type Streams<'a> = (ResMut<'a, Assets<LayeredMusic>>, ResMut<'a, Assets<Panned<LayeredMusic>>>);
+/// The loops' stream assets, as they are (background loops) and through the stage (placed
+/// ones), and the stage (`crate::audio_stage`).
+pub(crate) type Streams<'a> = (ResMut<'a, Assets<LayeredMusic>>, ResMut<'a, Assets<Staged<LayeredMusic>>>, Res<'a, Stage>);
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
@@ -270,7 +282,7 @@ fn play(
     (state, paused, poker): (Res<State<PlayState>>, Res<Paused>, Option<Res<crate::poker::PokerScreen>>),
     (player, intro, second): (Option<Res<Player>>, Option<Res<crate::intro::Intro>>, Option<Res<SecondListener>>),
     data: Option<Res<nvf_assets::GameData>>,
-    mut pcm: ResMut<Assets<PcmSound>>,
+    (mut pcm, mut staged_pcm): (ResMut<Assets<PcmSound>>, ResMut<Assets<Staged<PcmSound>>>),
     mut streams: Streams,
     mut sources: MessageReader<SoundSource>,
     // Not the loops fading out after a stop: they play their fade out (audio_out).
@@ -397,14 +409,14 @@ fn play(
             if let Some(p) = amb.loops.get(&m.key) {
                 p.set(gain);
                 if let Some(pan) = &p.pan {
-                    pan.set(heard_pan(eye, player.heading, second.as_deref(), m.at));
+                    crate::sfx::hear(pan, &player, second.as_deref(), m.at, None);
                     if let Some(o) = occlusion.as_deref_mut() {
                         o.track(pan, m.at);
                     }
                 }
             } else if !held {
                 // A 2D sound is not panned (audio.md §15.2).
-                let pan = (!s.has("2D")).then(|| Pan::new(heard_pan(eye, player.heading, second.as_deref(), m.at)));
+                let pan = (!s.has("2D")).then(|| crate::sfx::SoundAt::new(m.at, Some(&player), second.as_deref()).pan);
                 if file_pending(amb, sfx, &data.vfs, m.sound) {
                     continue;
                 }
@@ -423,7 +435,7 @@ fn play(
         } else if s.has("Play At Random") && roll && amb.busy_until.get(&m.key).is_none_or(|&t| now >= t) {
             let chance = s.random_chance_percent / 100.0;
             if sfx.rng.next_f32() < chance {
-                let mut out = Out { commands: &mut commands, assets: &mut pcm, settings: &settings, player: Some(&*player), second: second.as_deref() };
+                let mut out = Out { commands: &mut commands, assets: &mut pcm, staged: &mut staged_pcm, stage: &streams.2, settings: &settings, player: Some(&*player), second: second.as_deref() };
                 let mut pick = amb.picks.remove(&m.key);
                 let now_heard = one_shot_heard(&mut out, sfx, &data.vfs, FormId(m.sound), Some(m.at), &mut pick);
                 if let Some(p) = pick {
@@ -619,7 +631,8 @@ fn release_files(real: Res<Time<Real>>, limits: Option<Res<nvf_assets::KeepLimit
 impl Plugin for AmbientPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Ambient>()
-            .add_audio_source::<Panned<LayeredMusic>>()
+            .init_resource::<Stage>()
+            .add_audio_source::<Staged<LayeredMusic>>()
             // After sfx's prepare (the decodes finished, the voices playing, the
             // listener under water) and before its play, which plays the region sounds
             // asked for here in the same frame.

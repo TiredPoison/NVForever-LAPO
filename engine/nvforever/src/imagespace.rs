@@ -112,6 +112,19 @@ pub struct ImageSpaceGrade {
     /// texture has the picture's size and only its top-left part is drawn. Set in the render
     /// world ([`depth_part`]); the blur passes read the depth through it.
     pub depth_part: Vec4,
+    /// The area's look (`area_look.rs`), drawn before the grade above and
+    /// never on the Pip-Boy's screen. The tone step: the gain, the power before, the
+    /// exposure, the power after.
+    pub look_scene: Vec4,
+    /// The shoulder's steepness, its ceiling, where it starts; whether there is a tone step.
+    pub look_tone: Vec4,
+    /// Image Adjust: the dark colour in linear light (rgb) and the saturation (a).
+    pub look_dark: Vec4,
+    /// The light colour in linear light (rgb) and the strength (a).
+    pub look_light: Vec4,
+    /// The brightness, the contrast, how much of the look is shown; whether there is a look
+    /// at all (0: all of it is skipped).
+    pub look_misc: Vec4,
 }
 
 /// VATS mode's grade for the interface's colour `rgb` (the settings page's HUD colour):
@@ -154,6 +167,11 @@ impl Default for ImageSpaceGrade {
             bokeh: Vec4::ZERO,
             codemod: Vec4::ZERO,
             depth_part: Vec4::ONE,
+            look_scene: Vec4::ONE,
+            look_tone: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            look_dark: Vec4::ONE,
+            look_light: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            look_misc: Vec4::new(1.0, 1.0, 0.0, 0.0),
         }
     }
 }
@@ -720,11 +738,12 @@ pub(crate) fn update_grade(
     new_game: Option<Res<nvf_play::script::NewGame>>,
     wait: Option<Res<nvf_play::wait::WaitMenu>>,
     sleep: Option<Res<nvf_play::wait::SleepFade>>,
-    (pip, projections, death, vats): (
+    (pip, projections, death, vats, area): (
         Option<Res<nvf_play::pipboy::PipBoy>>,
         Query<(&Projection, &GlobalTransform), With<nvf_play::PlayerCamera>>,
         Option<Res<crate::death_cam::DeathCam>>,
         Option<Res<nvf_play::vats_mode::VatsMode>>,
+        Option<Res<crate::area_look::AreaLook>>,
     ),
     (sim, aim, wheel, talk, creator, photo, tone_presets, codemod_vfx): (
         Option<Res<nvf_play::sim::SimState>>,
@@ -838,7 +857,22 @@ pub(crate) fn update_grade(
     // while its camera moves for the shot [design].
     let (photo_b, photo_s, photo_c) = photo.as_deref().and_then(|p| p.look()).unwrap_or((1.0, 1.0, 1.0));
     let motion = if photo.as_deref().is_some_and(|p| p.on) { 0.0 } else { motion };
+    let [look_scene, look_tone, look_dark, look_light, look_misc] = area.as_deref().map_or(crate::area_look::Profile::NEUTRAL.uniforms(0.0), |a| a.uniforms());
+    // NVR lets through a share of the game's own grade (`area_look.rs`): the saturation
+    // times its share, the brightness, contrast and tint by theirs.
+    let mut c = c;
+    if let Some([saturation, brightness, contrast, tint]) = area.as_deref().and_then(|a| a.weather_share()) {
+        c.saturation *= saturation;
+        c.brightness = 1.0 + (c.brightness - 1.0) * brightness;
+        c.contrast = 1.0 + (c.contrast - 1.0) * contrast;
+        c.tint_amount = (c.tint_amount * tint).clamp(0.0, 1.0);
+    }
     let g = ImageSpaceGrade {
+        look_scene,
+        look_tone,
+        look_dark,
+        look_light,
+        look_misc,
         tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),
         fade: Vec4::from_array(effect.fade),
         radial: Vec4::new(r.strength, r.ramp_up, r.start, r.ramp_down),

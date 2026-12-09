@@ -236,27 +236,30 @@ pub struct BodyState {
 /// hulls) is most of the cost of adding a reference; inserting is cheap.
 pub struct PreparedRef {
     pub form_id: u32,
-    objects: Vec<PreparedObject>,
+    pub(crate) objects: Vec<PreparedObject>,
+    /// Its still collision as triangles, when they were made with it (`crate::soup`;
+    /// `Some(None)`: made, and it has none).
+    pub(crate) soup: Option<Option<Arc<crate::soup::Soup>>>,
     /// Conversion errors, in the order [`PhysWorld::add_ref`] reports them.
     errors: Vec<ConvertError>,
     /// Its dynamic bodies are added asleep ([`PreparedRef::asleep`]).
     asleep: bool,
 }
 
-struct PreparedObject {
+pub(crate) struct PreparedObject {
     /// Index in the list given to [`PreparedRef::new`].
     index: u16,
-    layer: u8,
-    motion: Motion,
+    pub(crate) layer: u8,
+    pub(crate) motion: Motion,
     /// A loose body on the Non Collidable layer, placed fixed and touching nothing
     /// ([`rooted`]).
-    rooted: bool,
-    material: Material,
+    pub(crate) rooted: bool,
+    pub(crate) material: Material,
     /// Body pose in the world, rapier units.
-    pose: Pose,
+    pub(crate) pose: Pose,
     /// It responds to the weather's wind (`CollisionObject::wind`).
     wind: bool,
-    leaves: Vec<Leaf>,
+    pub(crate) leaves: Vec<Leaf>,
     /// Contact shell times the reference's scale, game units.
     shell: f32,
     /// The node the object hangs on (`CollisionObject::node`).
@@ -278,12 +281,12 @@ fn rooted(o: &CollisionObject) -> bool {
 }
 
 /// The surface and mass properties of a collision object.
-struct Material {
+pub(crate) struct Material {
     friction: f32,
     restitution: f32,
     mass: f32,
     /// Havok material code of the convex leaves (`CollisionObject::material`).
-    code: Option<u32>,
+    pub(crate) code: Option<u32>,
 }
 
 impl PreparedRef {
@@ -295,7 +298,7 @@ impl PreparedRef {
 
     /// With `k` metres per game unit.
     fn build(k: f32, pose: &RefPose, objects: &[CollisionObject]) -> PreparedRef {
-        let mut out = PreparedRef { form_id: pose.form_id, objects: Vec::new(), errors: Vec::new(), asleep: false };
+        let mut out = PreparedRef { form_id: pose.form_id, objects: Vec::new(), soup: None, errors: Vec::new(), asleep: false };
         let ref_rot = match convert::rotation(&pose.rotation) {
             Ok(r) => r,
             Err(e) => {
@@ -359,7 +362,9 @@ impl PreparedRef {
 /// [`PreparedRef`]; added by [`PhysWorld::insert_terrain`]).
 pub struct PreparedTerrain {
     pub grid: (i32, i32),
-    collider: ColliderBuilder,
+    pub(crate) collider: ColliderBuilder,
+    /// Its triangles, when they were made with it (`crate::soup`).
+    pub(crate) soup: Option<Option<Arc<crate::soup::Soup>>>,
 }
 
 impl PreparedTerrain {
@@ -371,11 +376,11 @@ impl PreparedTerrain {
     /// The terrain of the cell at `grid` on its landscape surface (`surface`: the LAND grid
     /// as stored or smoothed, `fnv_world::land_surface`), for a world with `params`.
     pub fn from_surface(params: &PhysParams, grid: (i32, i32), surface: &fnv_world::land_surface::Surface) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre) }
+        PreparedTerrain { grid, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre), soup: None }
     }
 
     fn build(k: f32, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider(grid, heights, k) }
+        PreparedTerrain { grid, collider: crate::terrain::collider(grid, heights, k), soup: None }
     }
 }
 
@@ -454,7 +459,7 @@ pub struct PhysWorld {
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
-    terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    pub(crate) terrain: BTreeMap<(i32, i32), ColliderHandle>,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
     pub(crate) ref_nodes: BTreeMap<u32, Vec<Option<String>>>,
@@ -536,6 +541,8 @@ pub struct PhysWorld {
     pub(crate) vehicle_ai_arrivals: Vec<crate::vehicles::VehicleAiArrived>,
     pub(crate) vehicle_joints: BTreeMap<u64, crate::vehicles::ActiveVehicleJoint>,
     pub(crate) vehicle_joints_broken: Vec<crate::vehicles::VehicleJointBroken>,
+    /// The triangles that came and went, while something asked for them (`crate::soup`).
+    pub(crate) soups: Option<crate::soup::SoupFeed>,
 }
 
 impl PhysWorld {
@@ -611,6 +618,7 @@ impl PhysWorld {
             vehicle_ai_arrivals: Vec::new(),
             vehicle_joints: BTreeMap::new(),
             vehicle_joints_broken: Vec::new(),
+            soups: None,
         }
     }
 
@@ -624,6 +632,12 @@ impl PhysWorld {
     pub fn insert_terrain(&mut self, t: PreparedTerrain) {
         let grid = t.grid;
         self.remove_terrain(grid);
+        if self.soups.is_some() {
+            let soup = t.soup.clone().unwrap_or_else(|| t.ground_soup(self.k).map(Arc::new));
+            if let (Some(feed), Some(soup)) = (self.soups.as_mut(), soup) {
+                feed.events.push(crate::soup::SoupEvent::Terrain(grid, soup));
+            }
+        }
         // Dynamic bodies rest on the terrain's contact shell too (see `TERRAIN_SHELL`).
         let c = t.collider.user_data(Owner::Terrain { x: grid.0, y: grid.1 }.encode()).contact_skin(TERRAIN_SHELL * self.k);
         let h = self.w.insert_collider(c, None);
@@ -635,6 +649,9 @@ impl PhysWorld {
     pub fn remove_terrain(&mut self, grid: (i32, i32)) -> bool {
         let Some(h) = self.terrain.remove(&grid) else { return false };
         self.w.remove_collider(h);
+        if let Some(feed) = self.soups.as_mut() {
+            feed.events.push(crate::soup::SoupEvent::TerrainGone(grid));
+        }
         self.fit_prediction();
         self.mark_dirty(DirtyBy::Bodies);
         true
@@ -668,6 +685,12 @@ impl PhysWorld {
     /// water is kept (see [`PhysWorld::add_ref`]).
     pub fn insert_ref(&mut self, p: PreparedRef) -> AddReport {
         self.remove_bodies(p.form_id);
+        if let Some(want) = self.soups.as_ref().map(|f| f.want) {
+            let soup = p.soup.clone().unwrap_or_else(|| p.still_soup(self.k, &want).map(Arc::new));
+            if let (Some(feed), Some(soup)) = (self.soups.as_mut(), soup) {
+                feed.events.push(crate::soup::SoupEvent::Ref(p.form_id, soup));
+            }
+        }
         let mut report = AddReport { errors: p.errors, ..Default::default() };
         let mut handles = Vec::new();
         for o in p.objects {
@@ -809,6 +832,9 @@ impl PhysWorld {
         self.wind.remove(&form_id);
         for b in bodies {
             self.remove_body(b);
+        }
+        if let Some(feed) = self.soups.as_mut() {
+            feed.events.push(crate::soup::SoupEvent::RefGone(form_id));
         }
         self.mark_dirty(DirtyBy::Bodies);
         true
@@ -1928,6 +1954,8 @@ impl PhysWorld {
             vehicle_ai_arrivals: self.vehicle_ai_arrivals.clone(),
             vehicle_joints: self.vehicle_joints.clone(),
             vehicle_joints_broken: self.vehicle_joints_broken.clone(),
+            // A copy feeds nobody.
+            soups: None,
         }
     }
 

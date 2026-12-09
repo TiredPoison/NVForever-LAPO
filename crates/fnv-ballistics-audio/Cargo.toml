@@ -1,0 +1,8 @@
+[package]
+name = "fnv-ballistics-audio"
+description = "When and from where a projectile passing a listener is heard (headless): a supersonic bullet's shock, a slower one's pass, one cue a projectile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
