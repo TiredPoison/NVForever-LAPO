@@ -226,7 +226,12 @@ plan for a second, or slower than 20 units/s), else 64 units inside it; so do th
 a column (below). Before #2122 every follower used that rule, and a run of main
 (bdd4cb8ba) had GoodspringsSettler01Ref on DefaultFollowPlayerFar stop at 404 of 512
 [observed: issue #2122]. A target that is gone or dead
-is not followed. The goal counts as met at once (`package_goal_met`), so the periodic
+is not followed. With no way after the target (it stands on a separate navmesh island,
+more than 512 units off the navmesh, or behind a locked door) the follower stands and
+keeps the package, trying again after 2 seconds, doubled at each failure in a row up to
+16 (`Ai::follow_no_way`, the waits of `alert::NO_WAY_RETRY_SECONDS`); before #7047 one
+failed way set the package aside for a game hour (§5.2) [hypothesis, as §5.2's]. A
+creature that cannot open doors, the way needing one, still has it set aside. The goal counts as met at once (`package_goal_met`), so the periodic
 choice may replace the package as it may any other. The target being attacked and the
 Wait/StopWaiting functions (used by no script of the masters) are not built. The
 player's companions (teammates) are docs/design/followers.md: brought along on a change
@@ -293,7 +298,11 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   the key, or a location that names nothing): the package is set aside for one game
   hour (`Game::block_package`, `PackageCheck::Unreachable`) and the actor chooses again:
   the next valid package of its list [hypothesis: the game's behaviour is not
-  documented].
+  documented]. Not a Follow or Accompany package's walk after its moving target: that
+  one is tried again within seconds (§5.1, #7047). So is a Dialogue package's walk up
+  to an actor (it waits where it stands meanwhile) and a Find package's walk after one
+  [design: the same rule on the sibling walks]; a target that is not an actor keeps the
+  set-aside.
 - **Arrival** is reported to the game (`package_goal_met`), which lets a Must Complete
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at

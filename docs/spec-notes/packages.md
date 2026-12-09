@@ -423,7 +423,10 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [design, #2027]. How often and how far it moves is ours (observer check 115).
 - **Follow / Accompany / Escort**: keep a distance to a target actor (follow walks
   behind it; accompany paths to its destination; escort leads it to a destination);
-  follow can have start and end locations.
+  follow can have start and end locations. NVForever does not carry out a Follow's
+  start or end location or its PKFD trigger radius yet (#7047): which of PLDT and PLD2
+  holds which location is not recorded here, no Follow package of the masters has a
+  PLD2 (§2), and what the trigger radius sets off is not documented beyond its xEdit name.
 - **Find / Use Item At / Use Weapon / Ambush / Flee Not Combat / Wander**:
   search for and pick up / activate objects; go and use an item or furniture; shoot at
   a target with the PKW3 fire pattern; wait at a location until enemies enter another;
@@ -571,6 +574,12 @@ not work" on Escort]:
   player under an escort distance of 300 stood until the session ended, and one the
   player followed led the player to its location; our choice: the 64]. At the destination its goal is met. A target that is gone or dead
   is not waited for [our choice]. Without PKE2, 200 [our choice: the most common value].
+  A target that is the player, already at the destination (inside its cell, for an
+  interior) or in the escort's cell and nearer the destination than the escort, is not
+  waited for either: the escort goes on (and one already waiting sets off again) [documented: GECK wiki, Escort Package (Fallout 3-era page,
+  cited by #7047; not in the export above): with the player closer to the destination
+  "the actor should continue to move towards the target"]. Once it passes the player,
+  the player is behind it and the rule above holds again (`Ai::escort_led_ahead`).
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,

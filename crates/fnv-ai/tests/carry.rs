@@ -2276,6 +2276,44 @@ fn a_follower_keeps_step_with_a_walking_target() {
     assert!(gaps.iter().all(|g| *g < 256.0 + 64.0 + 80.0), "{gaps:?}");
 }
 
+/// A follower whose target steps off the navmesh, farther from it than a way can end
+/// (`fnv_nav::path::SNAP_RADIUS`), keeps its package and stands, looking for a way again
+/// only every few seconds (2, then 4, then 8), not at every update; once the target is
+/// back on the navmesh it follows again (#7047). Before, one failed way set the package
+/// aside for a game hour.
+#[test]
+fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // Both in cell C, the companion 200 units from the player: within its 256.
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // The player steps 1,000 units past the edge of cell C's navmesh (x 11,000).
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(7.0);
+    let ev = s.events(R_COMPANION);
+    // Tried at once, 2 s later and 4 s after that: 3 of the 14 updates.
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if *target == player)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // Back on the navmesh: within the next wait it follows again and catches up.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)), "{ev:?}");
+    assert!(dist(s.feet(R_COMPANION), [10500.0, 10900.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+}
+
 /// Two actors following one target walk after it in a line: the one nearer the target
 /// at first after the target, the other after it, nearer than the package's distance
 /// (`Ai::ahead_in_column`, `COLUMN_GAP`; the owner's playtest of 2026-10-24).
