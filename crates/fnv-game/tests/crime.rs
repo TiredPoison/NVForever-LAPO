@@ -1081,6 +1081,68 @@ fn an_assault_alarm_after_the_factions_members_were_killed_turns_nobody() {
     assert!(!g.crime_enemy(FormId(STRANGER_REF)));
 }
 
+const PLACE_AT_ME: u16 = 0x1025;
+
+/// `stranger.SendAssaultAlarm Player Legion`.
+fn alarm_on_legion(g: &mut Game) {
+    call(g, SEND_ASSAULT_ALARM, Some(STRANGER_REF), &[ArgValue::Value(Value::Ref(0x14)), ArgValue::Value(Value::Ref(LEGION))]);
+}
+
+/// A Legionary made by `decanus.PlaceAtMe Legionary`.
+fn spawn_legionary(g: &mut Game) -> FormId {
+    let r = FormId(call(g, PLACE_AT_ME, Some(DECANUS_REF), &[ArgValue::Value(Value::Ref(LEGIONARY))]) as u32);
+    assert!(g.created_actors().contains(&r));
+    r
+}
+
+/// #7055: the faction's first member by FormID stands in an unloaded cell; the members
+/// near the player in its loaded cell turn instead, one made by PlaceAtMe among them, and
+/// one in the cell beyond the reach does not [observed: observer check 241].
+#[test]
+fn an_assault_alarm_on_a_faction_turns_the_members_near_the_player_not_an_unloaded_one() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.get(FormId(LEGIONARY_REF)).unwrap().cell = Some(FormId(BARRACKS));
+    let near = spawn_legionary(&mut g);
+    let far = spawn_legionary(&mut g);
+    g.world.get(far).unwrap().pos = [fnv_game::crime::ASSAULT_ALARM_REACH * 2.0, 0.0, 0.0];
+    g.crimes.take_notes();
+    alarm_on_legion(&mut g);
+    assert_eq!(crimes(&mut g), vec![(Kind::Assault, vec![FormId(DECANUS_REF), near])]);
+    assert!(g.crime_enemy(FormId(DECANUS_REF)) && g.crime_enemy(near));
+    assert!(!g.crime_enemy(FormId(LEGIONARY_REF)), "the member in the unloaded cell stays calm");
+    assert!(!g.crime_enemy(far), "the member out of reach stays calm");
+    assert!(!g.crime_enemy(FormId(STRANGER_REF)));
+}
+
+/// #7055: a member that ignores crime, the first by FormID, does not take the alarm and
+/// turn nobody: the other member near the player turns.
+#[test]
+fn an_assault_alarm_on_a_faction_skips_a_member_that_ignores_crime() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(FormId(LEGIONARY_REF)).or_default().ignore_crime = true;
+    g.crimes.take_notes();
+    alarm_on_legion(&mut g);
+    assert_eq!(crimes(&mut g), vec![(Kind::Assault, vec![FormId(DECANUS_REF)])]);
+    assert!(g.crime_enemy(FormId(DECANUS_REF)));
+    assert!(!g.player.crime_enemies.contains(&FormId(LEGIONARY_REF)));
+}
+
+/// #7055 with #2926: the faction's one member alive is in an unloaded cell, so none is
+/// near the player: nobody turns, and the calling actor, no member, is not the stand-in.
+#[test]
+fn an_assault_alarm_on_a_faction_with_no_member_near_turns_nobody_not_the_caller() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.get(FormId(FIEND_REF)).unwrap().cell = Some(FormId(BARRACKS));
+    g.crimes.take_notes();
+    alarm_on_gang(&mut g);
+    assert_eq!(crimes(&mut g), vec![]);
+    assert!(!g.crime_enemy(FormId(STRANGER_REF)) && !g.crime_enemy(FormId(FIEND_REF)));
+    assert_eq!(last_alarm(&g), Some((None, 1, 0, 0)));
+}
+
 fn restore<'a>(f: &'a Fixture, snap: &fnv_game::game::GameSnapshot) -> Game<'a> {
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
     Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, snap).unwrap()
