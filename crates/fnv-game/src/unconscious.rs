@@ -216,6 +216,14 @@ impl crate::game::RefExtra {
     pub fn out_cold(&self) -> bool {
         self.unconscious || self.knocked_out.is_some()
     }
+
+    /// Dead or knocked out (a knockdown too): its body falls, and it is off any furniture
+    /// it was on (#7043). Not SetUnconscious's flag alone, which lays nobody down: the
+    /// scheduled sleepers (SCPT 0x00159A99) set it while lying in bed and stay there
+    /// (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6) [hypothesis, from those scripts].
+    pub fn fallen(&self) -> bool {
+        self.dead || self.knocked_out.is_some()
+    }
 }
 
 impl Game<'_> {
@@ -236,6 +244,14 @@ impl Game<'_> {
     /// such check there, its body lying as `Dying`, which they skip.
     pub fn is_set_unconscious(&self, r: FormId) -> bool {
         self.extra.get(&r).is_some_and(|e| e.unconscious)
+    }
+
+    /// Whether `r` lets go of the furniture it uses or has kept: fallen
+    /// ([`crate::game::RefExtra::fallen`]) or not present (disabled or deleted): what
+    /// the AI (`fnv_ai`) lets go of its kept furniture on; the engine's seats follow the
+    /// bodies it shows fallen (#7043).
+    pub fn lets_go_of_furniture(&self, r: FormId) -> bool {
+        !self.present(r) || self.extra.get(&r).is_some_and(|e| e.fallen())
     }
 
     /// Knock `r` out for `cause` (see the module notes). A stronger cause replaces the
@@ -273,12 +289,16 @@ impl Game<'_> {
         }
         let now = self.time;
         let facing_up = old.filter(|k| k.lying()).and_then(|k| k.facing_up);
-        self.extra.entry(r).or_default().knocked_out = Some(KnockOut { cause, at: now, facing_up, held: false, rising: None, pushed, shove });
-        // What it last detected reads Hidden at once, as SetUnconscious's does: the engine
-        // stops measuring a body on the ground, and its last readings would otherwise
-        // stand until they expire (#7361). Up again, its next measurement decides. The
-        // player, only ever knocked down, keeps its own detections [design].
+        let e = self.extra.entry(r).or_default();
+        e.knocked_out = Some(KnockOut { cause, at: now, facing_up, held: false, rising: None, pushed, shove });
+        // Off the furniture it was on: GetSitting and its kin read 0 from now, and the seat
+        // is free (#7043). What it last detected reads Hidden at once, as SetUnconscious's
+        // does: the engine stops measuring a body on the ground, and its last readings would
+        // otherwise stand until they expire (#7361). Up again, its next measurement decides.
+        // The player is not knocked down on furniture (`can_knock_down`) and keeps its own
+        // detections [design].
         if r != FormId::PLAYER_REF {
+            e.furniture = None;
             self.forget_detected_by(r);
         }
         self.emit(EventKind::KnockedOut { actor: r, cause: cause.name() });

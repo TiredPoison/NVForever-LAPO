@@ -3289,6 +3289,78 @@ fn an_actor_taken_off_its_furniture_by_an_alert_settles_again() {
     assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
 }
 
+/// The sitter on its chair and the sleeper in its bed, each kept for them.
+fn seated(f: &Fixture) -> Sim<'_> {
+    let mut s = sim(f, &[R_TO_CHAIR, R_SLEEP_C]);
+    s.run(30.0);
+    assert_eq!(s.ai.furniture_of(FormId(R_TO_CHAIR)), Some(FormId(CHAIR_C)));
+    assert_eq!(s.ai.furniture_of(FormId(R_SLEEP_C)), Some(FormId(BED_C)));
+    s
+}
+
+/// A death, a knockout and a Disable let go of the furniture an actor uses, for others
+/// to take; up or enabled again, its package takes it back there. SetUnconscious alone
+/// keeps a scheduled sleeper in its bed, the bed still kept for it (#7043;
+/// docs/spec-notes/unconscious.md §5.1-§5.2).
+#[test]
+fn death_knockout_and_disable_let_go_of_furniture_but_set_unconscious_does_not() {
+    use fnv_game::unconscious::Cause;
+    let f = fixture();
+    let (sitter, sleeper) = (FormId(R_TO_CHAIR), FormId(R_SLEEP_C));
+    // SetUnconscious 1 in bed.
+    let mut s = seated(&f);
+    s.game.extra.entry(sleeper).or_default().unconscious = true;
+    s.run(10.0);
+    assert_eq!(s.ai.agents[&sleeper].using, Some(FormId(BED_C)));
+    assert_eq!(s.ai.furniture_of(sleeper), Some(FormId(BED_C)));
+    // Killed: the chair is free, for good.
+    let mut s = seated(&f);
+    assert!(s.game.kill(sitter, None));
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.run(30.0);
+    assert_eq!(s.ai.furniture_of(sitter), None, "a corpse keeps no seat");
+    // Knocked out: free while it lies; up again, its package seats it again.
+    let mut s = seated(&f);
+    assert!(s.game.knock_out(sitter, Cause::Essential, None));
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.run(30.0);
+    assert!(s.game.knockout(sitter).is_none(), "up again");
+    assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
+    // Disabled: free; enabled again, seated again.
+    let mut s = seated(&f);
+    s.game.world.set_enabled(sitter, false).unwrap();
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.game.world.set_enabled(sitter, true).unwrap();
+    s.run(5.0);
+    assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
+}
+
+/// Out of the high process, where it is updated only every 120 s, a sitter killed or
+/// disabled lets go of its chair at once, not at its next update (#7043).
+#[test]
+fn a_sitter_out_of_the_high_process_lets_go_of_its_chair_at_once() {
+    let f = fixture();
+    let sitter = FormId(R_TO_CHAIR);
+    for disable in [false, true] {
+        let mut s = seated(&f);
+        assert!(s.ai.set_level(&s.game, sitter, fnv_ai::ProcessLevel::Low));
+        if disable {
+            s.game.world.set_enabled(sitter, false).unwrap();
+        } else {
+            assert!(s.game.kill(sitter, None));
+        }
+        s.run(1.0);
+        assert_eq!(s.ai.furniture_of(sitter), None, "disable={disable}");
+        assert_eq!(s.ai.agents[&sitter].using, None, "disable={disable}");
+    }
+}
+
 /// A patroller whose walk to a point an alert cut off walks on along its route once the
 /// search ends (issue #2137: Nipton's patroller stood 118 s after a fight) [documented:
 /// "Actor moves along patrol route continuously until another package evaluates", GECK

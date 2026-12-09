@@ -301,6 +301,16 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   before this: on a fresh `--cell FreesideAtomicWrangler` load both Garrets walked on
   0.26 s apart]. After any other getting-on clip the loop starts at its beginning, where
   that clip ends. Whether the original offsets or varies them: [observer check](../handoff/observer-checks/7148-barkeeper-idles.md).
+- **Dead, knocked out or disabled** [design, #7043]. An actor shown dead or knocked out
+  (`Dying`, `Corpse`, `KnockedOut`: `furniture::Fallen`) is off its furniture at once, as
+  for the Wait menu but without counting as getting up (log: `is off … at once (dead or
+  knocked out)`); its body is no longer placed on the seat, and no use begins for it.
+  The game clears its furniture use when it dies or is knocked out
+  (`Game::lets_go_of_furniture`), and the AI lets go of the furniture it kept for it,
+  also while it is disabled or deleted, and at once for one out of the high process (not
+  at its next low-process update); up or enabled again, its package begins again and takes
+  it back there. SetUnconscious alone does none of this: the scheduled sleepers set it while
+  lying in bed (unconscious.md §5.1) [hypothesis].
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
