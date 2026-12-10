@@ -870,6 +870,12 @@ impl TextureCache {
         s
     }
 
+    /// The handles of the images the cache holds, clamped copies included (remembered
+    /// failures hold none), for the GPU ledger ([`GpuLedger`](crate::release::GpuLedger)).
+    pub fn handles(&self) -> impl Iterator<Item = &Handle<Image>> {
+        self.map.values().chain(self.clamped.values()).flatten().map(|(h, _)| h)
+    }
+
     /// Drop the textures nothing has used for `keep.secs` ([`KeepLimits`](crate::release::KeepLimits)):
     /// counted from when the model or part that last held one went unused, where `hints`
     /// says (release.rs [`ImageHints`](crate::release::ImageHints)).
@@ -2607,6 +2613,30 @@ pub(crate) mod bc5_tests {
         assert_eq!(cache.release(&mut idle, &hints, 2.0, keep), 1);
         assert!(cache.is_empty());
         assert!(cache.snapshot(&images).is_empty());
+    }
+
+    /// The GPU ledger counts every image the cache holds, the clamped copy too, by its
+    /// descriptor, and splits them by whether a material still holds them.
+    #[test]
+    fn the_gpu_ledger_counts_the_cache_and_its_clamped_copies() {
+        use crate::release::{image_bytes, GpuLedger};
+        let owned = OwnedData::new();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let color = cache.get("old.dds", true, &owned.data, &mut images, None).unwrap();
+        let clamped = cache.get_clamped("old.dds", false, &owned.data, &mut images, None).unwrap();
+        let normal = cache.normal("old.dds", &owned.data, &mut images, None).unwrap().0;
+        let bytes = |h: &Handle<Image>| image_bytes(images.get(h).unwrap());
+        let (held, all) = (bytes(&color) + bytes(&clamped), bytes(&color) + bytes(&clamped) + bytes(&normal));
+        assert!(all > 0);
+        drop(normal);
+        let mut l = GpuLedger::default();
+        l.count_textures(cache.handles(), &images);
+        assert_eq!((l.texture_count, l.textures_unsized), (3, 0));
+        assert_eq!((l.textures_in_use, l.textures_idle), (held, all - held));
+        drop((color, clamped));
+        l.count_textures(cache.handles(), &images);
+        assert_eq!((l.textures_in_use, l.textures_idle), (0, all));
     }
 }
 

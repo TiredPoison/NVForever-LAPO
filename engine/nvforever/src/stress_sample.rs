@@ -11,9 +11,11 @@
 //! projectiles <n>[, gpu allocated <MB>, gpu reserved <MB>, gpu blocks <n>], mesh alloc
 //! <ms> ms, mesh alloc worst <ms> ms, meshes written <n>, meshes freed <n>, slabs made <n>,
 //! slab mb <MB>, slab mb copied <MB>, startup frames <n>, hidden frames <n>, phase changes
-//! <n>, window <ms> ms, at <place>`
+//! <n>, window <ms> ms[, ledger textures mb <MB>, ledger textures idle mb <MB>, ledger
+//! textures <n>], at <place>`
 //! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
-//! #3057)
+//! #3057; the `ledger` fields are the engine's own count of the texture cache's GPU bytes,
+//! `nvf_assets::release::GpuLedger`, where the release sweep runs)
 //! with what the engine holds now and where the camera is (the crash report's place text);
 //! `bodies awake` to `joints` are the physics solver's load now, and `solver ms` rapier's
 //! stage timers summed since the start (`fnv_phys::Stats::solver_us`: set-up, solve,
@@ -542,8 +544,14 @@ impl LoadedCounts<'_, '_> {
     }
 }
 
-/// The caches a sample counts, and the device whose allocator it reports.
-type Cached<'w> = (Option<Res<'w, nvf_assets::ModelCache>>, Option<Res<'w, nvf_assets::TextureCache>>, Option<Res<'w, bevy::render::renderer::RenderDevice>>);
+/// The caches a sample counts, the device whose allocator it reports and the engine's own
+/// count of the GPU bytes it holds.
+type Cached<'w> = (
+    Option<Res<'w, nvf_assets::ModelCache>>,
+    Option<Res<'w, nvf_assets::TextureCache>>,
+    Option<Res<'w, bevy::render::renderer::RenderDevice>>,
+    Option<Res<'w, nvf_assets::release::GpuLedger>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn sample(
@@ -614,10 +622,11 @@ fn sample(
         (format!("{}/{}/{}{solver}", st.bodies_fixed, st.bodies_kinematic, st.bodies_dynamic), p.world.ragdolls().count())
     });
     let gpu = cached.2.as_deref().map_or(String::new(), gpu_memory);
+    let ledger = cached.3.as_deref().map_or(String::new(), ledger_fields);
     // The full-detail ring's draw-only meshes, only while it draws any (full_detail.rs).
     let ring = if loaded.ring_refs > 0 { format!(", ring meshes {}", loaded.ring_refs) } else { String::new() };
     info!(
-        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{window}, at {}",
+        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{window}{ledger}, at {}",
         t,
         loaded.entities,
         loaded.refs,
@@ -657,6 +666,15 @@ fn gpu_memory(device: &bevy::render::renderer::RenderDevice) -> String {
         r.total_reserved_bytes as f64 / MB,
         r.blocks.len()
     )
+}
+
+/// The GPU ledger as sample fields (`, ledger textures mb <MB>, ledger textures idle mb
+/// <MB>, ledger textures <n>`), before the place: the texture cache's bytes all told, those
+/// only the cache holds, and its images (`nvf_assets::release::GpuLedger`). Unlike `gpu
+/// allocated` it falls when the cache lets textures go.
+fn ledger_fields(l: &nvf_assets::release::GpuLedger) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    format!(", ledger textures mb {:.1}, ledger textures idle mb {:.1}, ledger textures {}", l.texture_bytes() as f64 / MB, l.textures_idle as f64 / MB, l.texture_count)
 }
 
 fn report(mut exit: MessageReader<AppExit>, s: Res<Samples>) {
