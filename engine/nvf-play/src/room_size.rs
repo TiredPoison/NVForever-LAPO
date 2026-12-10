@@ -109,11 +109,20 @@ pub(crate) fn measure(mut size: ResMut<RoomSize>, loc: Res<crate::Location>, pla
     }
 }
 
+/// The sound effects are told the room's size, for a shot's own tail (`Sfx::room_metres`).
+fn tell_sfx(size: Res<RoomSize>, sfx: Option<ResMut<crate::sfx::Sfx>>) {
+    let Some(mut sfx) = sfx else { return };
+    let metres = size.mean_free_metres();
+    if sfx.room_metres != metres {
+        sfx.room_metres = metres;
+    }
+}
+
 /// Added by `crate::sfx::SfxPlugin`.
 pub(crate) fn build(app: &mut App) {
     // After physics has stepped, as the occlusion rays are (`SfxSet` runs after
     // `PlaySet::Sync`); `room_bus::follow` reads it a frame later, which is fine.
-    app.init_resource::<RoomSize>().add_systems(Update, measure.in_set(crate::sfx::SfxStep::Play));
+    app.init_resource::<RoomSize>().add_systems(Update, (measure, tell_sfx).chain().in_set(crate::sfx::SfxStep::Play));
 }
 
 #[cfg(test)]

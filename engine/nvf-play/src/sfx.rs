@@ -107,7 +107,10 @@
 //!   sound ([`Sfx::is_shot`]: its Shoot 3D, Shoot Dist, Shoot 2D and their mod variants,
 //!   not the shoot loop) plays whole for [`SHOT_HOLD`], then falls 60 dB over
 //!   [`SHOT_FADE`] and ends ([`PcmSound::trimmed`]): the room's reverb, not the file,
-//!   supplies the tail. The exit line counts them (`… shots played without their own
+//!   supplies the tail. The fall is quicker in a smaller room ([`shot_fade`], by the
+//!   room measured round the listener, `crate::room_size`) [design, the owner's playtest
+//!   of 2026-12-10: "a large open room and a closet sound the same"; the file's own
+//!   0.45 s covered the room's]. The exit line counts them (`… shots played without their own
 //!   tail in a room`).
 //! - The sounds animations and doors name in their text keys
 //!   (reloads, footsteps, armour rustle, doors) are sent here by nvforever's
@@ -861,6 +864,19 @@ pub const SHOT_HOLD: f32 = 0.22;
 /// … then falls 60 dB over this many seconds, where it ends [design, to be tuned by ear].
 pub const SHOT_FADE: f32 = 0.45;
 
+/// The fall of a shot's own file in a room whose mean free path is `metres`
+/// (`crate::room_size`; `None`: not measured yet), and which of the three it is: a closet
+/// (under 2.5 m) 0.15 s, a room (under 6 m) 0.28 s, a hall or a room not measured
+/// [`SHOT_FADE`] [design, to be tuned by ear; three steps so a file is trimmed at most
+/// three ways].
+pub fn shot_fade(metres: Option<f32>) -> (u8, f32) {
+    match metres {
+        Some(m) if m < 2.5 => (0, 0.15),
+        Some(m) if m < 6.0 => (1, 0.28),
+        _ => (2, SHOT_FADE),
+    }
+}
+
 /// The last seconds of a trimmed sound ([`PcmSound::trimmed`]), ramped linearly to zero so
 /// its end does not click [design: as long as a stop's `audio_out::DECLICK_FADE`].
 pub const TRIM_END_RAMP: f32 = 0.005;
@@ -1125,6 +1141,9 @@ pub struct Sfx {
     /// The listener's reverb environment now ([`crate::reverb::RoomReverb`] keeps it),
     /// and how many sounds were played through one.
     pub room_reverb: Option<&'static Preset>,
+    /// The mean free path of the room round the listener, metres (`crate::room_size`
+    /// keeps it current; `None` outside and until measured).
+    pub room_metres: Option<f32>,
     pub reverbed: u32,
     /// Sounds kept out of the room's reverb by their Reverb Attenuation Control (100),
     /// and the sum of the sends of those played through one (`crate::reverb::send_of`).
@@ -1184,9 +1203,10 @@ pub struct Sfx {
     /// Every weapon's shoot sounds ([`Sfx::is_shot`]), built on first use; `None` until
     /// then and again once a script changed a weapon's sounds ([`Sfx::forget_shot_sounds`]).
     shot_sounds: Option<HashSet<FormId>>,
-    /// The files played as a shot in a room ([`PcmSound::trimmed`]), by their asset, so a
-    /// shot does not trim its file again; dropped with the file ([`release_files`]).
-    trimmed: HashMap<bevy::asset::AssetId<PcmSound>, PcmSound>,
+    /// The files played as a shot in a room ([`PcmSound::trimmed`]), by their asset and
+    /// the room's step ([`shot_fade`]), so a shot does not trim its file again; dropped
+    /// with the file ([`release_files`]).
+    trimmed: HashMap<(bevy::asset::AssetId<PcmSound>, u8), PcmSound>,
     /// Shots played without their own tail in a room (module notes).
     pub shots_trimmed: u32,
 }
@@ -1225,6 +1245,7 @@ impl Sfx {
             silent: 0,
             failed: 0,
             room_reverb: None,
+            room_metres: None,
             reverbed: 0,
             reverb_kept_out: 0,
             reverb_send_sum: 0.0,
@@ -1277,9 +1298,10 @@ impl Sfx {
     }
 
     /// `pcm`, the file of asset `id`, as a shot in a room plays it ([`PcmSound::trimmed`]),
-    /// trimmed once and kept.
+    /// in the room round the listener ([`shot_fade`]), trimmed once for it and kept.
     fn trimmed_shot(&mut self, id: bevy::asset::AssetId<PcmSound>, pcm: &PcmSound) -> PcmSound {
-        self.trimmed.entry(id).or_insert_with(|| pcm.trimmed(SHOT_HOLD, SHOT_FADE)).clone()
+        let (step, fade) = shot_fade(self.room_metres);
+        self.trimmed.entry((id, step)).or_insert_with(|| pcm.trimmed(SHOT_HOLD, fade)).clone()
     }
 
     /// A sound made for a file: a SOUN of its own from now on, its file that path, no
@@ -1784,7 +1806,7 @@ fn release_files(real: Res<Time<Real>>, limits: Option<Res<nvf_assets::KeepLimit
     // A shot's trimmed file goes with its file (asked for again, it is trimmed again).
     if !drop.is_empty() && !sfx.trimmed.is_empty() {
         let kept: HashSet<_> = sfx.files.values().filter_map(|state| if let FileState::Ready(h) = state { Some(h.id()) } else { None }).collect();
-        sfx.trimmed.retain(|id, _| kept.contains(id));
+        sfx.trimmed.retain(|(id, _), _| kept.contains(id));
     }
     sfx.files_released += drop.len() as u64;
 }
@@ -2844,6 +2866,15 @@ mod tests {
 
     /// A weapon's shoot sounds are shots, its shoot loop is not; a forgotten set is built
     /// again from the weapons as they are then.
+    #[test]
+    fn a_shots_own_tail_is_shorter_in_a_smaller_room() {
+        let (closet, room, hall) = (shot_fade(Some(1.2)), shot_fade(Some(4.0)), shot_fade(Some(9.0)));
+        assert!(closet.1 < room.1 && room.1 < hall.1, "{closet:?} {room:?} {hall:?}");
+        assert_eq!([closet.0, room.0, hall.0], [0, 1, 2]);
+        assert_eq!(shot_fade(None), (2, SHOT_FADE));
+        assert_eq!(hall.1, SHOT_FADE);
+    }
+
     #[test]
     fn shot_sounds_are_a_weapons_shoot_sounds() {
         let mut forms = FxForms::default();

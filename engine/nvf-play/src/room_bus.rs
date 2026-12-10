@@ -34,9 +34,10 @@
 //!   open-air one, not [`crate::reverb::OPEN_AIR`]) is given to the bus sized to the room
 //!   measured round the listener (`crate::room_size`'s mean free path,
 //!   `crate::reverb::sized`): a small room's decay is shorter and duller than the data's,
-//!   never longer. Until the first measure, and outside, the data's preset as it is. A new
-//!   preset is taken at once; a change of the measured decay alone (in tenths of a
-//!   second) at most every [`RESIZE_EVERY`], so walking about a room does not rebuild it
+//!   never longer, and its returns come sooner and closer together. Until the first
+//!   measure, and outside, the data's preset as it is. A new preset is taken at once; a
+//!   change of the measured size alone (the decay in tenths of a second, the mean free
+//!   path in metres) at most every [`RESIZE_EVERY`], so walking about a room does not rebuild it
 //!   every frame. Each room given is logged (`room bus: room …`).
 //!
 //! An exit line: `room bus: …`.
@@ -245,8 +246,9 @@ fn follow(
     room: Res<RoomReverb>,
     settings: Option<Res<crate::sfx::SfxSettings>>,
     size: Option<Res<crate::room_size::RoomSize>>,
-    // The preset's name and the sized decay in tenths of a second (0: not sized).
-    mut told: Local<Option<(Option<&'static str>, u32)>>,
+    // The preset's name, the sized decay in tenths of a second (0: not sized) and the
+    // mean free path in whole metres.
+    mut told: Local<Option<(Option<&'static str>, u32, u32)>>,
     mut resized: Local<Option<Instant>>,
 ) {
     let Some(bus) = bus else { return };
@@ -254,13 +256,13 @@ fn follow(
     let metres = preset.filter(|p| !p.outdoor() && p.name != crate::reverb::OPEN_AIR.name).and_then(|_| size.as_ref().and_then(|s| s.mean_free_metres()));
     let sized = preset.zip(metres).map(|(p, m)| crate::reverb::sized(p, m));
     let decay = sized.map_or(0, |s| (s.decay_time * 10.0).round().max(1.0) as u32);
-    let now = (preset.map(|p| p.name), decay);
+    let now = (preset.map(|p| p.name), decay, metres.map_or(0, |m| m.round().clamp(0.0, 1000.0) as u32));
     if *told == Some(now) {
         return;
     }
     // A new room is taken at once, and so is a room's first size or its loss; a room
     // whose measured size alone moved, at most every [`RESIZE_EVERY`].
-    let resizing = told.is_some_and(|(name, before)| name == now.0 && before != 0 && now.1 != 0);
+    let resizing = told.is_some_and(|(name, before, _)| name == now.0 && before != 0 && now.1 != 0);
     if resizing && resized.is_some_and(|t| t.elapsed() < RESIZE_EVERY) {
         return;
     }
@@ -273,7 +275,7 @@ fn follow(
 fn tell(bus: &RoomBus, preset: Option<&'static Preset>, sized: Option<&Preset>, metres: Option<f32>) {
     match (preset, sized, metres) {
         (Some(p), Some(s), Some(m)) => {
-            info!("room bus: room {}, decay {:.2} s (the data's {:.2} s), mean free path {m:.1} m", p.name, s.decay_time, p.decay_time);
+            info!("room bus: room {}, decay {:.2} s (the data's {:.2} s), first return {:.0} ms, density {:.0} %, mean free path {m:.1} m", p.name, s.decay_time, p.decay_time, s.reflections_delay * 1000.0, s.density);
             bus.set_room(Some(s));
         }
         (Some(p), _, _) => {

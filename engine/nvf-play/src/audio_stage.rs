@@ -116,6 +116,9 @@ pub struct VoiceSpec {
     pub filter: VoiceFilters,
     /// The air it comes through, and the speed it is played at (`sfx::Air`).
     pub air: Option<(Air, f32)>,
+    /// Its pitch never bends with the listener's movement (no Doppler): a radio's song,
+    /// where a bend is heard as a warble and as a delay against the same song elsewhere.
+    pub steady: bool,
     /// A last frame cut short (fewer samples than channels) is dropped, not played: so
     /// for `sfx`'s effects, whose decoder read whole frames; the other modules' sources
     /// played it.
@@ -130,7 +133,7 @@ pub struct VoiceSpec {
 impl VoiceSpec {
     /// A flat, dry voice with its channels kept: untouched until something is set.
     pub fn flat() -> VoiceSpec {
-        VoiceSpec { spatial: Spatial::Flat, downmix: false, reverb: None, filter: VoiceFilters::None, air: None, whole_frames: false, category: None }
+        VoiceSpec { spatial: Spatial::Flat, downmix: false, reverb: None, filter: VoiceFilters::None, air: None, steady: false, whole_frames: false, category: None }
     }
 
     /// A voice at a place, mixed to one channel and panned by `pan`.
@@ -950,18 +953,19 @@ pub const HRTF_BLOCK: usize = 256;
 /// input; to be tuned by ear].
 pub const HRTF_TRIM: f32 = 0.59;
 
-/// How long a blocked sound's level and dullness take to move all the way, without the
-/// page's row [design: long enough that walking past a door frame is a fade and not a
-/// cut (the owner's playtest found 40 ms a hard cut), short enough to follow a door; 250
-/// ms until the rays looked along more than one line, then quicker at the owner's word].
-pub const BLOCK_EASE: Duration = Duration::from_millis(150);
+/// How long a blocked sound's level and dullness take to move all the way [design: the
+/// owner's word of 2026-12-10, after tuning it by ear on the page's row (which is gone):
+/// 20 ms. Earlier: 250 ms until the rays looked along more than one line, then 150 ms;
+/// 40 ms was a hard cut while one ray decided, and is not now that the rays and the
+/// scene soften an edge themselves].
+pub const BLOCK_EASE: Duration = Duration::from_millis(20);
 
-/// The "Occlusion smoothing" row's range and step (ms); the row's slider is a part of
-/// the longest.
+/// The range [`Acoustics::set_block_ease_ms`] holds a time to (ms). No settings row sets
+/// it (the owner's word, 2026-12-10); the tests do.
 pub const BLOCK_EASE_RANGE: (u32, u32) = (20, 500);
 pub const BLOCK_EASE_STEP: u32 = 10;
 
-/// Frames between a voice's looks at the "Occlusion smoothing" row.
+/// Frames between a voice's looks at [`Acoustics::block_ease_ms`].
 const EASE_LOOK: u32 = 256;
 
 /// … in a voice's first [`BLOCK_YOUNG`]: a sound that starts behind a wall is not looked
@@ -1128,7 +1132,7 @@ impl Acoustics {
         self.0.geometry_cache.store(on, Ordering::Relaxed);
     }
 
-    /// "Occlusion smoothing" (ms): how long a blocked sound's level and dullness take to
+    /// How long (ms) a blocked sound's level and dullness take to
     /// move all the way. Read by playing voices, so a change is heard at once.
     pub fn block_ease_ms(&self) -> u32 {
         self.0.block_ease_ms.load(Ordering::Relaxed)
@@ -1217,8 +1221,8 @@ impl BusSend {
 }
 
 /// What stands in a sound's way, eased: the level and the low-pass move to the targets
-/// the main thread sets ([`Pan::set_blocked`]) over [`BLOCK_EASE`], or over what the
-/// page's "Occlusion smoothing" row says now when it follows one ([`BlockEase::following`]).
+/// the main thread sets ([`Pan::set_blocked`]) over [`BLOCK_EASE`], or over what
+/// [`Acoustics::block_ease_ms`] says now when it follows one ([`BlockEase::following`]).
 /// With nothing in the way and at rest it gives the sample back untouched, to the bit.
 pub(crate) struct BlockEase {
     gain: f32,
@@ -1233,13 +1237,13 @@ pub(crate) struct BlockEase {
     /// The cutoff the target share was worked out for, and that share.
     cutoff: f32,
     target_share: f32,
-    /// The rows whose "Occlusion smoothing" sets `step`, and frames to the next look.
+    /// The rows whose [`Acoustics::block_ease_ms`] sets `step`, and frames to the next look.
     rows: Option<Acoustics>,
     look: u32,
 }
 
 impl BlockEase {
-    /// … whose time is the page's row, as it is now and as it changes.
+    /// … whose time is the rows', as it is now and as it changes.
     pub(crate) fn following(rate: u32, rows: &Acoustics) -> BlockEase {
         BlockEase { rows: Some(rows.clone()), ..BlockEase::new(rate) }
     }
@@ -1359,7 +1363,7 @@ impl<S: Source> AdvancedVoice<S> {
             Spatial::Flat => None,
             Spatial::Point(pan) => Some(pan.clone()),
         };
-        let bend = pan.clone().filter(|_| how.acoustics.doppler());
+        let bend = pan.clone().filter(|_| how.acoustics.doppler() && !spec.steady);
         // A sound in a room, where the run has a shared one: it sends there. So does a
         // spoken line, whose own reverb would be cut at the line's end (the original's
         // way, kept by the vanilla stage): in the shared room it rings out [design, the
@@ -1563,7 +1567,7 @@ impl<S: Source> Iterator for AdvancedVoice<S> {
 /// greys them without the Advanced renderer): read by the sounds that start after a
 /// change.
 fn register_acoustics(app: &mut App, group: &'static str) {
-    use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
+    use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting};
     const OUTPUTS: [&str; 2] = ["Headphones", "Speakers"];
     fn output(w: &World) -> String {
         OUTPUTS[usize::from(!w.resource::<Acoustics>().headphones())].to_string()
@@ -1676,22 +1680,6 @@ fn register_acoustics(app: &mut App, group: &'static str) {
         ChoiceList { names: cache_names, chosen: cache_chosen, pick: pick_cache, save: cache_saved, load: take_cache, ask_keep: false },
     );
     crate::settings::set_choice_action(app, "acoustics-geometry-cache", |name| name == CACHE_CLEAR);
-    add_setting(
-        app,
-        Setting::slider(
-            "acoustics-smoothing",
-            group,
-            "Occlusion smoothing",
-            "How long a sound takes to fade as it goes behind something or comes out. Short follows quickly and can sound abrupt; long is gentle and lags.",
-            Slider {
-                get: |w| w.resource::<Acoustics>().block_ease_ms() as f32 / BLOCK_EASE_RANGE.1 as f32,
-                set: |w, v| w.resource::<Acoustics>().set_block_ease_ms((v * BLOCK_EASE_RANGE.1 as f32 / BLOCK_EASE_STEP as f32).round() as u32 * BLOCK_EASE_STEP),
-                min: BLOCK_EASE_RANGE.0 as f32 / BLOCK_EASE_RANGE.1 as f32,
-                step: BLOCK_EASE_STEP as f32 / BLOCK_EASE_RANGE.1 as f32,
-                shown: Some(|v| format!("{:.0} ms", v * BLOCK_EASE_RANGE.1 as f32)),
-            },
-        ),
-    );
     add_setting(
         app,
         Setting {
@@ -2094,7 +2082,7 @@ mod tests {
         for _ in 0..frames / 4 {
             b.run((1.0, f32::INFINITY), 1.0);
         }
-        assert!(b.gain > 0.45 && b.gain < 0.6, "a quarter of the way after a quarter of the time: {}", b.gain);
+        assert!((b.gain - 0.6).abs() < 0.01, "a quarter of the way after a quarter of the time: {}", b.gain);
         for _ in 0..frames {
             b.run((1.0, f32::INFINITY), 1.0);
         }

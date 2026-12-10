@@ -252,7 +252,7 @@ pub const SECTIONS: &[Section] = &[
     section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer"]),
     // The Advanced renderer's own rows (the advanced audio proposal, tier 1), greyed
     // without it (NEEDS_CHOICE).
-    section("Audio", Some("Acoustics"), &["acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-smoothing", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]),
+    section("Audio", Some("Acoustics"), &["acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]),
     // Hold time, Double-tap window and Combo window: the controller's binding kinds
     // (controller.md §2a).
     section("Controls", Some("Input"), &["controls:device", "button-style", "controls:automatic-input", "controls:rumble", "controls:hold-time", "controls:double-tap", "controls:combo-window"]),
@@ -1158,7 +1158,6 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("acoustics-transmission", "acoustics-occlusion", "Needs Occlusion."),
     ("acoustics-geometry", "acoustics-occlusion", "Needs Occlusion."),
     ("acoustics-geometry-cache", "acoustics-geometry", "Needs World Geometry."),
-    ("acoustics-smoothing", "acoustics-occlusion", "Needs Occlusion."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-size", "dynamic-crosshair", "Needs Dynamic Crosshair."),
@@ -1337,7 +1336,6 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("acoustics-transmission", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     ("acoustics-geometry", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     ("acoustics-geometry-cache", "audio-renderer", &["Advanced"], "Advanced renderer only."),
-    ("acoustics-smoothing", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     ("acoustics-doppler", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     ("ballistic-acoustics", "audio-renderer", &["Advanced"], "Advanced renderer only."),
     ("acoustics-max-sources", "audio-renderer", &["Advanced"], "Advanced renderer only."),

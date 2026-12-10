@@ -172,6 +172,14 @@ pub fn preset(name: Option<&str>) -> Option<&'static Preset> {
 pub const DECAY_PER_METRE: f32 = 0.10;
 /// The shortest decay [`sized`] gives a room, seconds [design].
 pub const SIZED_DECAY_LEAST: f32 = 0.25;
+/// The first return's path over the mean free path, the latest first return and the
+/// latest start of the tail after it [`sized`] gives, seconds [design, to be tuned by ear].
+pub const SIZED_FIRST_RETURN: f32 = 1.5;
+pub const SIZED_REFLECTIONS_MOST: f32 = 0.080;
+pub const SIZED_REVERB_MOST: f32 = 0.060;
+/// The mean free path, metres, from which a room keeps the preset's whole density
+/// [`sized`]; a smaller room's falls with it, to a fifth [design, to be tuned by ear].
+pub const SIZED_DENSITY_FULL: f32 = 8.0;
 
 /// `preset` for a room whose mean free path (the average distance from the listener to
 /// the surfaces round them, `crate::room_size`) is `mean_free_metres` [design, to be
@@ -183,7 +191,18 @@ pub const SIZED_DECAY_LEAST: f32 = 0.25;
 /// 0.4, a furnished room; not a measured fact]. When that takes the decay under 0.8 of the
 /// data's, the room is small: its first return 300 mB stronger (to at most 0), its
 /// reflected highs down to at most -900 mB and its tail's highs at most 0.6 of the decay,
-/// a strong first return and a short, dull, deep tail. A mean free path that is not a
+/// a strong first return and a short, dull, deep tail.
+///
+/// The room's size is also heard in when things come back and how closely [design, the
+/// owner's playtest of 2026-12-10: a shot inside no longer rang as outside, but "a large
+/// open room and a closet sound the same"; the decay alone, 0.3 to 0.8 s over the rooms
+/// measured, did not tell them apart]: the first return comes after the sound has gone
+/// [`SIZED_FIRST_RETURN`] mean free paths (never sooner than the data's, at most
+/// [`SIZED_REFLECTIONS_MOST`]) and the tail starts a mean free path's travel after that
+/// (never sooner than the data's, at most [`SIZED_REVERB_MOST`]), so a closet answers at
+/// once and a hall after a gap; and the density falls with the size under
+/// [`SIZED_DENSITY_FULL`], which shortens the tail's loops: a small room's echoes are
+/// close together and boxy, a big one's wide apart. A mean free path that is not a
 /// positive number leaves the preset as it is.
 pub fn sized(preset: &Preset, mean_free_metres: f32) -> Preset {
     if !mean_free_metres.is_finite() || mean_free_metres <= 0.0 {
@@ -192,7 +211,11 @@ pub fn sized(preset: &Preset, mean_free_metres: f32) -> Preset {
     // `max` then `min`, not `clamp`: a preset shorter than the least (Padded Cell's
     // 0.17 s) keeps its own.
     let decay_time = (DECAY_PER_METRE * mean_free_metres).max(SIZED_DECAY_LEAST).min(preset.decay_time);
-    let mut out = Preset { decay_time, ..*preset };
+    let travel = mean_free_metres / crate::sfx::SPEED_OF_SOUND;
+    let reflections_delay = (SIZED_FIRST_RETURN * travel).min(SIZED_REFLECTIONS_MOST).max(preset.reflections_delay);
+    let reverb_delay = travel.min(SIZED_REVERB_MOST).max(preset.reverb_delay);
+    let density = preset.density * (0.2 + 0.8 * mean_free_metres / SIZED_DENSITY_FULL).min(1.0);
+    let mut out = Preset { decay_time, reflections_delay, reverb_delay, density, ..*preset };
     if decay_time < 0.8 * preset.decay_time {
         out.reflections = (preset.reflections + 300).min(0).max(preset.reflections);
         out.room_hf = preset.room_hf.min(-900);
@@ -610,9 +633,19 @@ mod tests {
         let s = sized(small, 4.5);
         assert!((s.decay_time - 0.45).abs() < 1e-5, "{}", s.decay_time);
         assert_eq!((s.reflections, s.room_hf, s.decay_hf_ratio), (-100, -900, 0.6));
-        assert_eq!((s.name, s.reverb, s.reflections_delay), (small.name, small.reverb, small.reflections_delay));
-        // A space as big as the data's room, or bigger: the data's.
-        assert_eq!(sized(small, 50.0), *small);
+        assert_eq!((s.name, s.reverb), (small.name, small.reverb));
+        // It answers after the sound has gone to its walls, and its echoes are close.
+        assert!((s.reflections_delay - 1.5 * 4.5 / 343.0).abs() < 1e-6 && (s.reverb_delay - 4.5 / 343.0).abs() < 1e-6, "{s:?}");
+        assert!((s.density - 65.0).abs() < 1e-4, "{}", s.density);
+        // A closet answers sooner and closer than a hall, and never sooner than the data's.
+        let (closet, hall) = (sized(small, 1.0), sized(small, 12.0));
+        assert!(closet.reflections_delay < s.reflections_delay && s.reflections_delay < hall.reflections_delay);
+        assert!(closet.density < s.density && s.density < hall.density && hall.density == small.density);
+        assert_eq!((closet.reflections_delay, closet.reverb_delay), (small.reflections_delay, small.reverb_delay));
+        // A space as big as the data's room, or bigger: the data's decay and levels, the
+        // latest returns.
+        let big = sized(small, 50.0);
+        assert_eq!(big, Preset { reflections_delay: SIZED_REFLECTIONS_MOST, reverb_delay: SIZED_REVERB_MOST, ..*small });
         // A cupboard: the least decay.
         assert!((sized(small, 0.5).decay_time - SIZED_DECAY_LEAST).abs() < 1e-6);
         // No measure: the data's.

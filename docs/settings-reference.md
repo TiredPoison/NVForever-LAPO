@@ -1472,14 +1472,6 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   stays on the player's machine.
 - Registered in `engine/nvf-play/src/audio_stage.rs`
 
-### `acoustics-smoothing`: Occlusion smoothing
-
-- On the page: How long a sound takes to fade as it goes behind something or comes out. Short
-  follows quickly and can sound abrupt; long is gentle and lags.
-- In full: [design] A slider, 20 to 500 ms in steps of 10; 150 ms by default. Needs
-  Occlusion. Playing sounds follow a change at once.
-- Registered in `engine/nvf-play/src/audio_stage.rs`
-
 ### `acoustics-doppler`: Doppler
 
 - On the page: Moving things change pitch as they pass.

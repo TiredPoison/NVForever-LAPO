@@ -68,6 +68,15 @@
 //!   (`crate::audio_stage`, `SoundAt`, its gains eased over `crate::sfx::PAN_EASE`); the
 //!   Pip-Boy plays flat, at the listener. A
 //!   receiver is heard only within that maximum distance.
+//! - **One sound a station** [design, the owner's playtest of 2026-12-10: five radios
+//!   playing one song in a building were heard "eerie", as through a chorus]: every
+//!   receiver and actor playing one station here is one playing of it ([`one_a_station`]),
+//!   keyed by the station, as loud as their levels add as power (never over the loudest
+//!   alone at full level) and placed where those levels put it between them: at the one
+//!   radio heard, between two heard alike. Each as a sound of its own started in a frame
+//!   of its own and drifted by its Doppler bend, a few to tens of milliseconds apart,
+//!   which the ear hears as a comb and a chorus, not as five radios. Its pitch never
+//!   bends (`VoiceSpec::steady`): a song warbles at a walk's bend.
 //! - **No subtitles**: a station's talk lines are heard, never subtitled (owner, list 5
 //!   item 27).
 //! - The Esc pause menu and a loading screen hold the radios and the programmes, as for
@@ -126,6 +135,55 @@ pub const MUSIC_HOLD: f64 = 8.0;
 const PIPBOY: u32 = u32::MAX;
 const PIPBOY_STATIC: u32 = u32::MAX - 1;
 const TABLE: u32 = u32::MAX - 2;
+
+/// Something that plays a station now: its key among the playing sounds, the station's
+/// base, its gain by distance, whether it is the Pip-Boy, and where it is (`None`: not
+/// panned).
+type Heard = (u32, u32, f32, bool, Option<[f32; 3]>);
+
+/// `heard` with everything at a place that plays one station made one entry (module
+/// notes, "One sound a station"): its key the station's base, its gain the root of the
+/// sum of the gains' squares (at most 1, or the loudest's when that is more), its place
+/// the mean of the places weighted by the gains' squares (the first's while all are
+/// silent). What is not at a place (the Pip-Boy, the poker table) stays as it is, and the
+/// order of first appearance is kept.
+fn one_a_station(heard: Vec<Heard>) -> Vec<Heard> {
+    let mut out: Vec<Heard> = Vec::with_capacity(heard.len());
+    // For each entry of `out` made of placed ones: Σg², Σg²·place, the loudest gain.
+    let mut sums: Vec<Option<(f32, [f32; 3], f32)>> = Vec::with_capacity(heard.len());
+    for (key, st, g, pipboy, at) in heard {
+        let Some(at) = at.filter(|_| !pipboy) else {
+            out.push((key, st, g, pipboy, at));
+            sums.push(None);
+            continue;
+        };
+        let g = if g.is_finite() { g.max(0.0) } else { 0.0 };
+        let w = g * g;
+        match out.iter().zip(&sums).position(|(o, s)| o.1 == st && s.is_some()) {
+            Some(i) => {
+                let (power, place, loudest) = sums[i].as_mut().expect("found by it");
+                *power += w;
+                for (p, a) in place.iter_mut().zip(at) {
+                    *p += w * a;
+                }
+                *loudest = loudest.max(g);
+            }
+            None => {
+                out.push((st, st, g, false, Some(at)));
+                sums.push(Some((w, at.map(|a| w * a), g)));
+            }
+        }
+    }
+    for (o, s) in out.iter_mut().zip(&sums) {
+        if let Some((power, place, loudest)) = s {
+            if *power > 0.0 {
+                o.2 = power.sqrt().min(loudest.max(1.0));
+                o.4 = Some(place.map(|p| p / power));
+            }
+        }
+    }
+    out
+}
 
 /// A station heard at the listener, flat, wherever the player is: the casino's music at
 /// NVForever's poker table (`crate::poker`, docs/design/poker.md §4). While it is set
@@ -891,7 +949,9 @@ fn play(
 
     // Everything that plays a station now: (key, station base, gain by distance, Pip-Boy,
     // where it is: `None` for the Pip-Boy, which is not panned).
-    let mut heard: Vec<(u32, u32, f32, bool, Option<[f32; 3]>)> = Vec::new();
+    let mut heard: Vec<Heard> = Vec::new();
+    // The receivers playing each station here, for the summary's count.
+    let mut members: HashMap<u32, Vec<u32>> = HashMap::new();
     // At the poker table only its station is heard.
     let table = table.0.filter(|_| settings.play);
     if let Some(base) = table {
@@ -906,7 +966,8 @@ fn play(
         let t = template(&places, &sfx, r.station, Some(r.base));
         // The nearer listener's distance (split screen's player 2 too).
         let d = heard_distance(eye, second, r.position);
-        let playing = radio.playing.contains_key(&r.ref_id);
+        // One playing a station (`one_a_station`): keyed by the station.
+        let playing = radio.playing.contains_key(&r.station);
         if d >= t.max_distance * if playing { LEAVE } else { 1.0 } {
             continue;
         }
@@ -923,6 +984,7 @@ fn play(
             continue;
         }
         heard.push((r.ref_id, r.station, heard_gain(&t, eye, second, r.position), false, Some(r.position)));
+        members.entry(r.station).or_default().push(r.ref_id);
     }
     if settings.play && table.is_none() {
         for (&actor, &station_ref) in &rt.game.radio.npc_radios {
@@ -947,6 +1009,7 @@ fn play(
             heard.push((PIPBOY, base, 1.0 - share, true, None));
         }
     }
+    let heard = one_a_station(heard);
     // Heard at all: on, tuned to a station received here, sound on, not at the poker table.
     let pip_heard = settings.play && settings.volume > 0.0 && table.is_none() && pip_station.is_some() && pip_share.is_some();
     let radio_volume = volumes.as_ref().map_or(1.0, |v| v.get(SoundCategory::Radio));
@@ -1111,6 +1174,10 @@ fn play(
             let d = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
             cover.note(Some(crate::sound_cover::SoundCover::key(crate::sound_cover::RADIO_KIND, u64::from(w.key))), w.level, d, crate::sound_cover::LOOP_HOLD, cover_now);
         }
+        // The receivers this playing stands for are heard while it plays.
+        if w.at.is_some() && radio.playing.contains_key(&w.key) {
+            radio.heard.extend(members.get(&w.key).into_iter().flatten());
+        }
         if let Some(p) = radio.playing.get(&w.key) {
             if p.track == w.track {
                 p.level.store(gain.to_bits(), Ordering::Relaxed);
@@ -1145,7 +1212,7 @@ fn play(
             // gains kept current by `crate::sfx`.
             Some(at) => {
                 let at = SoundAt::new(at, Some(&player), second);
-                match stage.stage(&VoiceSpec::point(at.pan.clone()), sound) {
+                match stage.stage(&VoiceSpec { steady: true, ..VoiceSpec::point(at.pan.clone()) }, sound) {
                     Voice::Staged(s) => commands.spawn((AudioPlayer::<Staged<RadioSound>>(staged.add(s)), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id(),
                     Voice::Untouched(s) => commands.spawn((AudioPlayer::<RadioSound>(assets.add(s)), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id(),
                 }
@@ -1156,7 +1223,7 @@ fn play(
             PIPBOY => "the Pip-Boy".to_string(),
             PIPBOY_STATIC => "the Pip-Boy's static".to_string(),
             TABLE => "the poker table".to_string(),
-            k => format!("{k:08X}"),
+            k => format!("{k:08X} ({} here)", members.get(&k).map_or("an actor".to_string(), |m| if m.len() == 1 { format!("receiver {:08X}", m[0]) } else { format!("{} receivers", m.len()) })),
         };
         let what = match (&w.track, w.response) {
             (Track::Line { .. }, Some((_, r, _))) => format!("response {r}"),
@@ -1171,10 +1238,7 @@ fn play(
         match w.key {
             PIPBOY => radio.pipboy_parts += 1,
             PIPBOY_STATIC | TABLE => {}
-            k if rt.game.radio.npc_radios.contains_key(&FormId(k)) => {}
-            k => {
-                radio.heard.insert(k);
-            }
+            k => radio.heard.extend(members.get(&k).into_iter().flatten()),
         }
         if looping {
             radio.loops += 1;
@@ -1406,6 +1470,27 @@ mod tests {
     mod itr_track_tests;
 
     use super::*;
+
+    #[test]
+    fn radios_of_one_station_are_one_sound_between_them() {
+        let (a, b) = ([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]);
+        // Two heard alike: one entry keyed by the station, halfway, a little louder.
+        let out = one_a_station(vec![(1, 9, 0.5, false, Some(a)), (PIPBOY, 9, 1.0, true, None), (2, 9, 0.5, false, Some(b)), (3, 8, 0.25, false, Some(b))]);
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].0, out[0].1, out[0].3), (9, 9, false));
+        assert!((out[0].2 - 0.5f32.hypot(0.5)).abs() < 1e-6 && (out[0].4.unwrap()[0] - 50.0).abs() < 1e-4, "{:?}", out[0]);
+        // The Pip-Boy is not placed and stays; another station is its own.
+        assert_eq!(out[1], (PIPBOY, 9, 1.0, true, None));
+        assert_eq!(out[2], (8, 8, 0.25, false, Some(b)));
+        // The nearer one draws the sound to it; five at full level are no louder than one.
+        let near = one_a_station(vec![(1, 9, 0.9, false, Some(a)), (2, 9, 0.1, false, Some(b))]);
+        assert!(near[0].4.unwrap()[0] < 2.0 && near[0].2 < 0.91, "{:?}", near[0]);
+        let five = one_a_station((1..=5).map(|k| (k, 9, 1.0, false, Some(a))).collect());
+        assert_eq!((five.len(), five[0].2, five[0].4), (1, 1.0, Some(a)));
+        // All silent: the first's place, no level.
+        let silent = one_a_station(vec![(1, 9, 0.0, false, Some(b)), (2, 9, f32::NAN, false, Some(a))]);
+        assert_eq!(silent, vec![(9, 9, 0.0, false, Some(b))]);
+    }
 
     /// A skipped line is put on its last part with that part's time run out at once.
     #[test]

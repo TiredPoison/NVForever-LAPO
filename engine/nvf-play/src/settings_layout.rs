@@ -589,7 +589,6 @@ mod shared_table_tests {
         ("acoustics-transmission", "Sound"),
         ("acoustics-geometry", "Sound"),
         ("acoustics-geometry-cache", "Sound"),
-        ("acoustics-smoothing", "Sound"),
         ("acoustics-doppler", "Sound"),
         ("ballistic-acoustics", "Sound"),
         ("acoustics-max-sources", "Sound"),
@@ -875,7 +874,7 @@ mod shared_table_tests {
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
         assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
-        assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer", "", "[Acoustics]", "acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-smoothing", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]);
+        assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer", "", "[Acoustics]", "acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
             keys(&list, &l, NVF_FEATURES_TAB),
@@ -1289,7 +1288,7 @@ mod android_profile_tests {
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
         assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
-        assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer", "", "[Acoustics]", "acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-smoothing", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]);
+        assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer", "", "[Acoustics]", "acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
             keys(&list, &l, NVF_FEATURES_TAB),
