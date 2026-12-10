@@ -222,6 +222,15 @@ The launcher shows AMD's applicable text verbatim from
 `crates/nvf-dlss-files/src/ffx/amd-fidelityfx.license.txt`. The files come from AMD's
 own release repository on the player's request. NVForever ships no AMD DLLs.
 
+This fork's Windows release archive carries `phonon.dll`, Valve's Steam Audio library
+(Apache-2.0), unmodified and in binary form, beside `nvforever.exe` (the fork owner's
+decision, 2026-12-10). It is a separate work, not part of NVForever and not under
+NVForever's licence: the Advanced audio renderer loads it at run time and the game plays
+without it. Its licence, a notice and Valve's third-party notices (among them Intel's
+binary-only Integrated Performance Primitives) are in `licenses/steam-audio` of the
+archive; the file is taken from Valve's own release when the archive is built and is
+not in this repository.
+
 The capture plugin `nvf_capture` is a separate program that runs inside the original
 game. It is under the same licence with an additional permission under GPLv3 section 7
 to be combined with the game and the xNVSE script extender

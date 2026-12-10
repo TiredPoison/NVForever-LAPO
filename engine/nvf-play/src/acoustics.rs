@@ -19,9 +19,9 @@
 //! line says so. On systems other than Windows there is no binding yet and [`Hrtf::load`]
 //! says so.
 //!
-//! How it reaches a player: the Nuclear Sunset fork's Windows archive carries Valve's
+//! How it reaches a player: this fork's Windows release archive carries Valve's
 //! `phonon.dll` (53 MB) beside the executable with `licenses\steam-audio\` (the fork
-//! owner's decision, 2026-12-10; `tools/nuclear-sunset/package.ps1`, the notices in
+//! owner's decision, 2026-12-10; `.github/workflows/release.yml`, the notices in
 //! `tools/release/steam-audio/`). The file is not in the repository and the engine never
 //! downloads it. For the main project it is undecided (its owner's call, proposal
 //! decision 4): the library holds binary-only third-party parts, and the project's
