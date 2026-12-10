@@ -19,10 +19,13 @@
 //! line says so. On systems other than Windows there is no binding yet and [`Hrtf::load`]
 //! says so.
 //!
-//! Footnote, undecided (owner's call, proposal decision 4): whether a release *bundles*
-//! `phonon.dll` (53 MB, its third-party notices to be reviewed first) or *fetches* it on
-//! request the first time Headphones is chosen. Until that is decided nothing downloads
-//! or ships it: a tester puts the file beside the executable or names it in `NVF_PHONON`.
+//! How it reaches a player: the Nuclear Sunset fork's Windows archive carries Valve's
+//! `phonon.dll` (53 MB) beside the executable with `licenses\steam-audio\` (the fork
+//! owner's decision, 2026-12-10; `tools/nuclear-sunset/package.ps1`, the notices in
+//! `tools/release/steam-audio/`). The file is not in the repository and the engine never
+//! downloads it. For the main project it is undecided (its owner's call, proposal
+//! decision 4): the library holds binary-only third-party parts, and the project's
+//! licence is GPL-3.0-or-later.
 
 #[cfg(windows)]
 mod phonon;

@@ -1384,9 +1384,21 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 ### `voice-reverb`: Voice reverb
 
 - On the page: What people say around you echoes in the place you are in, as Reverb does for
-  world sounds. Conversations stay dry.
+  world sounds. Conversations stay dry without Conversation acoustics.
 - In full: What people say around you echoes in the place you are in, up to the end of each
-  line, as Reverb does for world sounds. Conversations stay dry.
+  line, as Reverb does for world sounds. Conversations stay dry without Conversation
+  acoustics.
+- Registered in `engine/nvf-play/src/audio_out.rs`
+
+### `conversation-acoustics`: Conversation acoustics
+
+- On the page: Someone you talk with is heard from where they stand and in the room, as
+  other speech is. Off: their lines play whole and dry at both ears. NVForever's own.
+- In full: [design] Off by default. Needs Dialogue voice. A line of the conversation with
+  you plays as an overheard line does: placed at the speaker, following you both, into the
+  room's reverb when Voice reverb is on, and through whatever the audio renderer does for a
+  placed voice. Only a speaker within 600 units in your own space; a conversation through
+  an intercom, or with someone farther away, stays whole and dry.
 - Registered in `engine/nvf-play/src/audio_out.rs`
 
 ### `sound-distance`: Distance sound

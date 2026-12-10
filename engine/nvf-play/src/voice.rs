@@ -63,6 +63,16 @@
 //!   conversation with the player stays dry. [`VoiceSettings::reverb`] (the Sound tab's
 //!   Voice reverb) keeps every line dry.
 //!
+//! - **Conversation acoustics** ([`VoiceSettings::conversation_placed`], the Sound tab's
+//!   row, off unless chosen) [design, the owner's word of 2026-12-10: NVForever's own, not
+//!   the original's]: a line of the conversation with the player is heard as an overheard
+//!   line is, from where its speaker stands and in the listener's room, following both
+//!   while it lasts, so whatever the renderer does for a placed voice (the HRTF, what
+//!   stands in the way, the shared room) it does for the conversation ([`conversation_heard`]).
+//!   Only a speaker within [`DIALOG_MIN_DISTANCE`], where a voice is at full level, and
+//!   in the player's space; a conversation held through an intercom, or with someone
+//!   farther or elsewhere, stays whole and dry so it is never faint.
+//!
 //! - **A response's own sound.** A response with a sound (TRDT; creatures' and robots'
 //!   combat lines, `fnv_game::combat_lines`) plays that SOUN where its speaker stands
 //!   instead of a voice file, through `crate::sfx` (`voice: … plays its sound <edid>`); the
@@ -110,11 +120,14 @@ pub struct VoiceSettings {
     pub lengths: bool,
     /// Lines said at a place go into the room's reverb ([`crate::reverb::for_voice`]).
     pub reverb: bool,
+    /// The conversation with the player is heard from where its speaker stands (module
+    /// notes, "Conversation acoustics").
+    pub conversation_placed: bool,
 }
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true, fast_silent: false }
+        VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true, conversation_placed: false, fast_silent: false }
     }
 }
 
@@ -161,6 +174,14 @@ pub fn line_gain(distance: f32, through: bool) -> f32 {
 /// distance, when given), or at any distance through a talking activator ([`line_gain`]).
 pub fn in_reach(distance: f32, through: bool, reach: Option<f32>) -> bool {
     through || distance < reach.unwrap_or(DIALOG_MAX_DISTANCE)
+}
+
+/// Where a line of the conversation with the player is heard from (module notes,
+/// "Conversation acoustics"): at its speaker (`at`: the place and the distance, `None`
+/// when the speaker is in another space) with the setting `on`, the speaker within
+/// [`DIALOG_MIN_DISTANCE`] and not `through` an intercom; else `None`, whole and flat.
+pub fn conversation_heard(on: bool, through: bool, at: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32)> {
+    at.filter(|&(_, d)| on && !through && d <= DIALOG_MIN_DISTANCE)
 }
 
 /// The least gain at which an overheard line shows its subtitle: −20 dB, reached at about
@@ -712,7 +733,15 @@ fn play(
         // A line outside the conversation is heard from where it is said, or not at all;
         // a 2D one (Say's is2D) as the conversation's.
         // How far: from the nearer listener (`crate::sfx::heard_distance`).
-        let heard = if s.conversation || s.two_d { None } else { Some(player.and_then(|p| hearing(&sim, p, s.place).map(|(at, _)| (at, heard_distance(p.eye(), second, at))))) };
+        let at = || player.and_then(|p| hearing(&sim, p, s.place).map(|(at, _)| (at, heard_distance(p.eye(), second, at))));
+        let heard = if s.two_d {
+            None
+        } else if s.conversation {
+            // The conversation's: at its speaker with Conversation acoustics, else flat.
+            conversation_heard(settings.conversation_placed, s.intercom || s.through, at()).map(Some)
+        } else {
+            Some(at())
+        };
         let out_of_hearing = match heard {
             Some(Some((_, d))) if !in_reach(d, s.through, None) => Some(format!("{d:.0} units away")),
             Some(None) if player.is_some() => {
@@ -951,6 +980,14 @@ mod tests {
         assert!(!cut_to_one_cry(long, 1.09, 1, false), "a short file plays whole");
         assert!(!cut_to_one_cry(long, 15.23, 2, false), "a line of several responses is left whole");
         assert!(!cut_to_one_cry(long, 15.23, 1, true), "the conversation's line is left whole");
+        // Conversation acoustics: at the speaker only when on, near and not an intercom.
+        let near = Some(([1.0, 2.0, 3.0], 200.0));
+        assert_eq!(conversation_heard(true, false, near), near);
+        assert_eq!(conversation_heard(false, false, near), None);
+        assert_eq!(conversation_heard(true, true, near), None);
+        assert_eq!(conversation_heard(true, false, Some(([0.0; 3], DIALOG_MIN_DISTANCE + 1.0))), None);
+        assert_eq!(conversation_heard(true, false, None), None);
+        assert!(!VoiceSettings::default().conversation_placed);
         let named = r"sound\voice\falloutnv.esm\bennyvoice\vmsbennydialogue_death_00112233_1.ogg";
         assert!(!cut_to_one_cry(named, 15.23, 1, false), "a named NPC's own Death line is not cut");
     }

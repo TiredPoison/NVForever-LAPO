@@ -249,7 +249,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     ),
     section("Audio", Some("Volume"), &["volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio"]),
-    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-distance", "sound-occlusion", "audio-renderer"]),
+    section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "conversation-acoustics", "sound-distance", "sound-occlusion", "audio-renderer"]),
     // The Advanced renderer's own rows (the advanced audio proposal, tier 1), greyed
     // without it (NEEDS_CHOICE).
     section("Audio", Some("Acoustics"), &["acoustics-output", "acoustics-occlusion", "acoustics-transmission", "acoustics-geometry", "acoustics-geometry-cache", "acoustics-doppler", "ballistic-acoustics", "acoustics-max-sources"]),
@@ -1159,6 +1159,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("acoustics-geometry", "acoustics-occlusion", "Needs Occlusion."),
     ("acoustics-geometry-cache", "acoustics-geometry", "Needs World Geometry."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
+    ("conversation-acoustics", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-size", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-thickness", "dynamic-crosshair", "Needs Dynamic Crosshair."),

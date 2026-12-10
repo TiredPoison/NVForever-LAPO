@@ -671,10 +671,23 @@ pub fn register_settings(app: &mut App) {
                 key: "voice-reverb",
                 group: GROUP_SOUND,
                 label: "Voice reverb",
-                note: "What people say around you echoes in the place you are in, as Reverb does for world sounds. Conversations stay dry.",
+                note: "What people say around you echoes in the place you are in, as Reverb does for world sounds. Conversations stay dry without Conversation acoustics.",
                 switches: "",
                 get: |w| w.resource::<crate::voice::VoiceSettings>().reverb,
                 set: |w, on| w.resource_mut::<crate::voice::VoiceSettings>().reverb = on,
+                slider: None,
+            },
+        );
+        add_setting(
+            app,
+            Setting {
+                key: "conversation-acoustics",
+                group: GROUP_SOUND,
+                label: "Conversation acoustics",
+                note: "Someone you talk with is heard from where they stand and in the room, as other speech is. Off: their lines play whole and dry at both ears. NVForever's own.",
+                switches: "",
+                get: |w| w.resource::<crate::voice::VoiceSettings>().conversation_placed,
+                set: |w, on| w.resource_mut::<crate::voice::VoiceSettings>().conversation_placed = on,
                 slider: None,
             },
         );
