@@ -18,6 +18,7 @@ test = false
 
 [dependencies]
 bevy.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 nvf-assets.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true

@@ -384,7 +384,9 @@ mod bound {
                     inputs.occlusion_type = phonon::OCCLUSION_VOLUMETRIC;
                     inputs.occlusion_radius = s.radius.max(0.01);
                     inputs.num_occlusion_samples = self.samples;
-                    inputs.num_transmission_rays = 3;
+                    // One surface, as the rays count it: a wall is a box with two faces, and
+            // more would take its material's loss twice.
+            inputs.num_transmission_rays = 1;
                 } else {
                     // A spare: nothing is worked out for it.
                     inputs.source = at(listener);

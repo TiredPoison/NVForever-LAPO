@@ -44,8 +44,10 @@
 //! - **On disk** (the "Geometry cache" row, [`Cache`]): a square's mesh as the library
 //!   saves it, named by a hash of what it was made from, in `<cache>\acoustics` of the
 //!   run's home, so a place seen before is read and not built. Each file carries a hash
-//!   of its bytes and is not given to the library unless it matches. Kept to
-//!   [`CACHE_MOST`]: the oldest go first. Never in the game's folder
+//!   of its bytes and is not given to the library unless it matches. Deflated; written
+//!   only once a square has stood [`SETTLED`] (not for every cell that arrives in it)
+//!   and has [`CACHE_LEAST`] triangles. Kept to [`CACHE_MOST`]: the oldest go first;
+//!   the row's Clear deletes all of it ([`clear_cache`]). Never in the game's folder
 //!   (`fnv_install::guard_write`); it is made from the game's data, so it stays on the
 //!   player's machine like the other caches.
 //! - **Materials** ([`materials`]): `audio_occlusion::MATERIALS`, the same table the rays
@@ -105,7 +107,15 @@ pub const CLEAR: f32 = 0.97;
 
 /// The most the meshes kept on disk may take (bytes); over it the oldest are deleted
 /// down to three quarters of it.
-pub const CACHE_MOST: u64 = 512 * 1024 * 1024;
+pub const CACHE_MOST: u64 = 256 * 1024 * 1024;
+/// A square of fewer triangles is not kept on disk: it is built in less time than a file
+/// is read [design; [observed] in the run of 2026-12-10 a third of the files were under
+/// 20 KB].
+pub const CACHE_LEAST: usize = 2000;
+/// How long a square's mesh has stood unchanged before it is kept on disk [design:
+/// [observed] in the runs of 2026-12-09 and 10, 391 files for some 60 squares, since a
+/// square was written again for every cell that arrived in it].
+pub const SETTLED: Duration = Duration::from_secs(20);
 
 /// The middles of the low and the middle band the library works in (Hz), for going
 /// between a level and cutoff and three bands.
@@ -261,23 +271,36 @@ pub fn mesh_name(vertices: &[[f32; 3]], triangles: &[[u32; 3]], material_of: &[u
 
 /// Raised when what a mesh on disk is made from, or its file, changes shape.
 pub const CACHE_FORMAT: u32 = 1;
-const CACHE_MAGIC: &[u8; 8] = b"NVFGEO01";
+const CACHE_MAGIC: &[u8; 8] = b"NVFGEO02";
 const CACHE_EXT: &str = "nvfgeo";
 
-/// A file's bytes for the library's `payload`: a magic, the payload's hash, the payload.
+/// A file's bytes for the library's `payload`: a magic, the payload's hash and length,
+/// the payload deflated ([observed] the library's bytes deflate to about a third).
 pub fn framed(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 16);
+    use std::io::Write;
+    let mut out = Vec::with_capacity(payload.len() / 2 + 20);
     out.extend_from_slice(CACHE_MAGIC);
     out.extend_from_slice(&fnv(0xcbf2_9ce4_8422_2325, payload.iter().map(|&b| u32::from(b))).to_le_bytes());
-    out.extend_from_slice(payload);
-    out
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let mut deflate = flate2::write::DeflateEncoder::new(out, flate2::Compression::new(6));
+    // Into a `Vec`: neither can fail.
+    let _ = deflate.write_all(payload);
+    deflate.finish().unwrap_or_default()
 }
 
 /// The payload of a file [`framed`] wrote, whole and unchanged; `None` for anything else.
-pub fn unframed(file: &[u8]) -> Option<&[u8]> {
-    let (head, payload) = file.split_at_checked(16)?;
-    let hash = u64::from_le_bytes(head[8..].try_into().ok()?);
-    (&head[..8] == CACHE_MAGIC && !payload.is_empty() && hash == fnv(0xcbf2_9ce4_8422_2325, payload.iter().map(|&b| u32::from(b)))).then_some(payload)
+pub fn unframed(file: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (head, deflated) = file.split_at_checked(20)?;
+    let hash = u64::from_le_bytes(head[8..16].try_into().ok()?);
+    let len = u32::from_le_bytes(head[16..].try_into().ok()?) as usize;
+    if &head[..8] != CACHE_MAGIC || len == 0 || len as u64 > CACHE_MOST {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(len);
+    // One byte past the length said, so a longer one is seen and not kept.
+    flate2::read::DeflateDecoder::new(deflated).take(len as u64 + 1).read_to_end(&mut payload).ok()?;
+    (payload.len() == len && hash == fnv(0xcbf2_9ce4_8422_2325, payload.iter().map(|&b| u32::from(b)))).then_some(payload)
 }
 
 /// Bytes the meshes on disk take now (the "Geometry cache" row shows it).
@@ -325,9 +348,22 @@ pub fn cache_megabytes() -> String {
     }
 }
 
+/// Deletes every mesh on disk (the "Geometry cache" row's Clear); what the scene holds now
+/// stays, and is kept again only as squares are built anew. How many files went.
+pub fn clear_cache() -> usize {
+    let Some(dir) = cache_dir() else { return 0 };
+    let gone = cache_files(&dir).into_iter().filter(|(path, ..)| fnv_install::guard_write(path, None).is_ok() && std::fs::remove_file(path).is_ok()).count();
+    cache_bytes();
+    CACHE_BYTES.store(cache_files(&dir).iter().map(|f| f.1).sum(), Ordering::Relaxed);
+    info!("audio geometry: {gone} meshes on disk deleted");
+    gone
+}
+
 /// The thread's side of the meshes on disk.
 struct Cache {
     dir: Option<PathBuf>,
+    /// The fewest triangles a mesh kept has ([`CACHE_LEAST`]).
+    least: usize,
 }
 
 impl Cache {
@@ -336,6 +372,13 @@ impl Cache {
         let dir = cache_dir();
         if let Some(dir) = &dir {
             let mut files = cache_files(dir);
+            // A file of an older kind is never read again: gone.
+            files.retain(|(path, ..)| {
+                use std::io::Read;
+                let mut magic = [0u8; 8];
+                let ours = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == CACHE_MAGIC;
+                ours || !(fnv_install::guard_write(path, None).is_ok() && std::fs::remove_file(path).is_ok())
+            });
             let mut total: u64 = files.iter().map(|f| f.1).sum();
             if total > CACHE_MOST {
                 files.sort_by_key(|f| f.2);
@@ -351,7 +394,7 @@ impl Cache {
             cache_bytes();
             CACHE_BYTES.store(total, Ordering::Relaxed);
         }
-        Cache { dir }
+        Cache { dir, least: CACHE_LEAST }
     }
 
     fn path(&self, name: &str) -> Option<PathBuf> {
@@ -361,7 +404,7 @@ impl Cache {
     /// The library's bytes kept under `name`, when they are there and whole.
     fn read(&self, name: &str) -> Option<Vec<u8>> {
         let file = std::fs::read(self.path(name)?).ok()?;
-        unframed(&file).map(<[u8]>::to_vec)
+        unframed(&file)
     }
 
     fn write(&self, name: &str, payload: &[u8]) {
@@ -391,6 +434,9 @@ struct Meshes {
     /// Each mesh's number in the scene and how many triangles it has.
     held: HashMap<MeshKey, (usize, u64)>,
     cache: Cache,
+    /// The meshes built and not on disk yet: the name each is kept by, and since when
+    /// it has stood ([`SETTLED`]).
+    unsaved: HashMap<MeshKey, (String, Instant)>,
 }
 
 impl Meshes {
@@ -400,13 +446,14 @@ impl Meshes {
         if let Some((id, _)) = self.held.remove(&key) {
             self.scene.remove_mesh(id);
         }
+        self.unsaved.remove(&key);
         let (vertices, triangles, material_of) = merged(soups);
         if triangles.is_empty() {
             return;
         }
         let started = Instant::now();
         // A door's few triangles are quicker built than read.
-        let name = (matches!(key, MeshKey::Square(_)) && shared.cache.load(Ordering::Relaxed)).then(|| mesh_name(&vertices, &triangles, &material_of, &self.table));
+        let name = (matches!(key, MeshKey::Square(_)) && triangles.len() >= self.cache.least && shared.cache.load(Ordering::Relaxed)).then(|| mesh_name(&vertices, &triangles, &material_of, &self.table));
         if let Some(id) = name.as_deref().and_then(|n| self.cache.read(n)).and_then(|bytes| self.scene.load_mesh(&bytes).ok()) {
             self.held.insert(key, (id, triangles.len() as u64));
             shared.read.fetch_add(1, Ordering::Relaxed);
@@ -421,12 +468,24 @@ impl Meshes {
                 shared.built_micros.fetch_add(took, Ordering::Relaxed);
                 shared.built_worst.fetch_max(took, Ordering::Relaxed);
                 if let Some(name) = name {
-                    if let Some(bytes) = self.scene.save_mesh(id) {
-                        self.cache.write(&name, &bytes);
-                    }
+                    self.unsaved.insert(key, (name, Instant::now()));
                 }
             }
             Err(why) => debug!("audio geometry: {key:?} left out: {why}"),
+        }
+    }
+
+    /// Keeps on disk one mesh that has stood `settled` long, when there is one: a square
+    /// still filling with cells is built again and again, and only what it comes to is
+    /// worth a file.
+    fn keep_one(&mut self, settled: Duration, shared: &Shared) {
+        let Some(key) = self.unsaved.iter().find(|(_, (_, since))| since.elapsed() >= settled).map(|(k, _)| *k) else { return };
+        let Some((name, _)) = self.unsaved.remove(&key) else { return };
+        if !shared.cache.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(bytes) = self.held.get(&key).and_then(|&(id, _)| self.scene.save_mesh(id)) {
+            self.cache.write(&name, &bytes);
         }
     }
 
@@ -434,6 +493,7 @@ impl Meshes {
         for (_, (id, _)) in self.held.drain() {
             self.scene.remove_mesh(id);
         }
+        self.unsaved.clear();
     }
 }
 
@@ -447,7 +507,7 @@ fn run(hrtf: Hrtf, msgs: Receiver<Msg>, shared: Arc<Shared>) {
             return;
         }
     };
-    let mut meshes = Meshes { scene, table: materials(), held: HashMap::new(), cache: Cache::open() };
+    let mut meshes = Meshes { scene, table: materials(), held: HashMap::new(), cache: Cache::open(), unsaved: HashMap::new() };
     // What is still to build: the newest shapes of each mesh, in the order asked for.
     let mut pending: HashMap<MeshKey, Vec<Arc<Soup>>> = HashMap::new();
     let mut order: VecDeque<MeshKey> = VecDeque::new();
@@ -485,6 +545,9 @@ fn run(hrtf: Hrtf, msgs: Receiver<Msg>, shared: Arc<Shared>) {
             if started.elapsed() >= BUILD_BUDGET {
                 break;
             }
+        }
+        if order.is_empty() {
+            meshes.keep_one(SETTLED, &shared);
         }
         *lock(&shared.waiting) = waiting(&pending);
         shared.squares.store(meshes.held.keys().filter(|k| matches!(k, MeshKey::Square(_))).count() as u64, Ordering::Relaxed);
@@ -915,7 +978,10 @@ mod tests {
         assert_ne!(name, mesh_name(&v, &t, &[UNKNOWN], &table));
         assert_ne!(name, mesh_name(&v, &t, &m, &table[..33]));
         let file = framed(&[1, 2, 3, 4]);
-        assert_eq!(unframed(&file), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(unframed(&file), Some(vec![1u8, 2, 3, 4]));
+        let long = vec![7u8; 100_000];
+        assert!(framed(&long).len() < 2000, "deflated");
+        assert_eq!(unframed(&framed(&long)), Some(long));
         let mut bad = file.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert_eq!(unframed(&bad), None, "a changed byte");
@@ -924,14 +990,14 @@ mod tests {
         assert_eq!(unframed(b"short"), None);
         // In a folder: written whole, read back, and anything else there is not a mesh.
         let dir = std::env::temp_dir().join(format!("nvf-geometry-cache-{}", std::process::id()));
-        let cache = Cache { dir: Some(dir.clone()) };
+        let cache = Cache { dir: Some(dir.clone()), least: 0 };
         assert_eq!(cache.read(&name), None);
         cache.write(&name, &[9, 8, 7]);
         assert_eq!(cache.read(&name), Some(vec![9, 8, 7]));
         assert_eq!(cache_files(&dir).len(), 1);
         std::fs::write(dir.join(format!("{name}.{CACHE_EXT}")), b"not a mesh").unwrap();
         assert_eq!(cache.read(&name), None);
-        assert_eq!(Cache { dir: None }.read(&name), None);
+        assert_eq!(Cache { dir: None, least: 0 }.read(&name), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -944,7 +1010,7 @@ mod tests {
         let hrtf = Hrtf::load(&dll, 48_000, 256).unwrap();
         let scene = DirectScene::new(&hrtf, SOURCES, SAMPLES).unwrap();
         let dir = std::env::temp_dir().join(format!("nvf-geometry-thread-{}", std::process::id()));
-        let mut meshes = Meshes { scene, table: materials(), held: HashMap::new(), cache: Cache { dir: Some(dir.clone()) } };
+        let mut meshes = Meshes { scene, table: materials(), held: HashMap::new(), cache: Cache { dir: Some(dir.clone()), least: 0 }, unsaved: HashMap::new() };
         let shared = Shared::default();
         shared.cache.store(true, Ordering::Relaxed);
         // A wall 10 m wide and 6 m high across +y, 5 m off.
@@ -960,7 +1026,18 @@ mod tests {
         meshes.scene.run([0.0; 3], &behind, &mut out);
         assert!(out[0].open < 0.05, "{out:?}");
         assert_eq!((shared.built.load(Ordering::Relaxed), shared.read.load(Ordering::Relaxed)), (1, 0));
+        // Not on disk until it has stood a while.
+        meshes.keep_one(Duration::from_secs(3600), &shared);
+        assert_eq!(cache_files(&dir).len(), 0);
+        meshes.keep_one(Duration::ZERO, &shared);
         assert_eq!(cache_files(&dir).len(), 1);
+        // A square too small to be worth a file is built and not kept.
+        meshes.cache.least = 3;
+        meshes.set(MeshKey::Square((5, 5)), std::slice::from_ref(&wall), &shared);
+        assert!(meshes.unsaved.is_empty());
+        meshes.set(MeshKey::Square((5, 5)), &[], &shared);
+        meshes.cache.least = 0;
+        shared.built.store(1, Ordering::Relaxed);
         // The same square again: from disk, and it hides as before.
         meshes.set(MeshKey::Square((0, 0)), std::slice::from_ref(&wall), &shared);
         meshes.scene.run([0.0; 3], &behind, &mut out);

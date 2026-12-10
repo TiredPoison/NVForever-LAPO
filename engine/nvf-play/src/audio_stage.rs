@@ -1631,7 +1631,16 @@ fn register_acoustics(app: &mut App, group: &'static str) {
     fn cache_names(_: &World) -> Vec<String> {
         let kept = crate::audio_geometry::cache_bytes() > 0;
         let size = crate::audio_geometry::cache_megabytes();
-        vec![if kept { format!("Off ({size} kept)") } else { "Off".to_string() }, format!("On ({size})")]
+        vec![if kept { format!("Off ({size} kept)") } else { "Off".to_string() }, format!("On ({size})"), CACHE_CLEAR.to_string()]
+    }
+    /// The choice that deletes what is on disk: an action, nothing kept.
+    const CACHE_CLEAR: &str = "Clear";
+    fn pick_cache(w: &mut World, text: &str) -> bool {
+        if text == CACHE_CLEAR {
+            crate::audio_geometry::clear_cache();
+            return true;
+        }
+        take_cache(w, text)
     }
     fn cache_chosen(w: &World) -> String {
         cache_names(w).swap_remove(usize::from(w.resource::<Acoustics>().geometry_cache()))
@@ -1658,14 +1667,15 @@ fn register_acoustics(app: &mut App, group: &'static str) {
             key: "acoustics-geometry-cache",
             group,
             label: "Geometry cache",
-            note: "Keeps what World geometry works out of each place on disk, so a place seen before is ready sooner. The size is what is kept now. Off keeps what is there and adds nothing.",
+            note: "Keeps what World geometry works out of each place on disk, so a place seen before is ready sooner. The size is what is kept now. Clear deletes it; Off keeps it and adds nothing.",
             switches: "",
             get: |_| false,
             set: |_, _| {},
             slider: None,
         },
-        ChoiceList { names: cache_names, chosen: cache_chosen, pick: take_cache, save: cache_saved, load: take_cache, ask_keep: false },
+        ChoiceList { names: cache_names, chosen: cache_chosen, pick: pick_cache, save: cache_saved, load: take_cache, ask_keep: false },
     );
+    crate::settings::set_choice_action(app, "acoustics-geometry-cache", |name| name == CACHE_CLEAR);
     add_setting(
         app,
         Setting::slider(

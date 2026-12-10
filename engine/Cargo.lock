@@ -5849,6 +5849,7 @@ dependencies = [
  "bevy_egui",
  "bevy_winit",
  "directories",
+ "flate2",
  "fnv-actor",
  "fnv-ballistics-audio",
  "fnv-codemod",

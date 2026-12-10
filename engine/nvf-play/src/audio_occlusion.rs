@@ -285,6 +285,19 @@ impl OcclusionStats {
     }
 }
 
+/// What a voice plays when the scene (`crate::audio_geometry`) answers for its sound:
+/// the scene's level and cutoff, never under what the rays last gave it [design, the
+/// owner's playtest of 2026-12-10: the rays' levels (the way round, the opening, [`DEPTH`])
+/// are the ones tuned by ear, and the scene alone buried a sound behind a wall deeper than
+/// they do]. So the scene opens a sound up as it comes into view and never closes it
+/// further than the tuned wall. With the rays seeing nothing in the way, the scene's own.
+pub fn with_rays(scene: Option<(f32, f32)>, rays: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    match (scene, rays) {
+        (Some(s), Some(r)) => Some((s.0.max(r.0), s.1.max(r.1))),
+        (s, _) => s,
+    }
+}
+
 fn tell(pan: &Pan, blocked: Option<(f32, f32)>) {
     let (gain, cutoff) = blocked.unwrap_or((1.0, f32::INFINITY));
     pan.set_blocked(gain, cutoff);
@@ -330,7 +343,8 @@ pub fn occlude(
         // The scene's answer goes to the voice as it comes; when the scene stops
         // answering, the voice is told what the rays last saw.
         match geometry.as_ref().and_then(|g| g.of(entity)) {
-            Some(now) => {
+            Some(scene) => {
+                let now = with_rays(scene, seen.get(&entity).and_then(|s| s.blocked));
                 if scene_told.insert(entity, now) != Some(now) {
                     tell(&pan, now);
                 }
@@ -443,6 +457,16 @@ mod tests {
         assert_eq!(reach(100.0), Some(76.0));
         assert_eq!(reach(1000.0), Some(950.0));
         assert_eq!(reach(10_000.0), Some(9904.0));
+    }
+
+    #[test]
+    fn the_scene_never_buries_a_sound_deeper_than_the_rays() {
+        let (rays, deep, open) = ((0.4, 1500.0), (0.1, 500.0), (0.8, 9000.0));
+        assert_eq!(with_rays(Some(deep), Some(rays)), Some(rays));
+        assert_eq!(with_rays(Some(open), Some(rays)), Some(open));
+        assert_eq!(with_rays(Some((0.1, 9000.0)), Some(rays)), Some((0.4, 9000.0)));
+        assert_eq!(with_rays(None, Some(rays)), None, "in view of the scene: clear");
+        assert_eq!(with_rays(Some(deep), None), Some(deep), "the rays saw nothing: the scene's own");
     }
 
     #[test]

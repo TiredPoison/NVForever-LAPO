@@ -1461,12 +1461,14 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 ### `acoustics-geometry-cache`: Geometry cache
 
 - On the page: Keeps what World geometry works out of each place on disk, so a place seen
-  before is ready sooner. The size is what is kept now. Off keeps what is there and adds
-  nothing.
-- In full: [design] A list of two, On by default; each choice shows the megabytes on disk
-  now. Needs World geometry. A square's mesh is kept as the library saves it, named by a hash
-  of what it was made from and checked whole before it is read, in `<cache>\acoustics` of the
-  run's home; at most 512 MB, the oldest deleted first. Made from the game's data, so it
+  before is ready sooner. The size is what is kept now. Clear deletes it; Off keeps it and
+  adds nothing.
+- In full: [design] Off, On (the default) and Clear; Off and On show the megabytes on disk
+  now, and Clear is an action that deletes them and keeps the choice as it was. Needs World
+  geometry. A square's mesh is kept as the library saves it, deflated, named by a hash of
+  what it was made from and checked whole before it is read, in `<cache>\acoustics` of the
+  run's home; only once the square has stood 20 seconds and only with 2,000 triangles or
+  more; at most 256 MB, the oldest deleted first. Made from the game's data, so it
   stays on the player's machine.
 - Registered in `engine/nvf-play/src/audio_stage.rs`
 
