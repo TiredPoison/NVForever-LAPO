@@ -15,7 +15,7 @@ use fnv_world::transform::ref_rotation;
 use fnv_world::alt_textures::AltTexture;
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
 use nvf_assets::actor::{ActorCtx, ActorParts};
-use nvf_assets::model::{ModelCtx, PreparedModel};
+use nvf_assets::model::{ModelCtx, PreparedModel, ReadyKey};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
@@ -1180,8 +1180,11 @@ fn despawn_all_dying(commands: &mut Commands, dying: &mut Vec<Entity>) {
 /// What is read ahead for one exterior cell on a worker thread: the models its
 /// references draw, and its landscape.
 pub struct CellAhead {
-    /// (model path, alternate textures) of the references drawn as static models.
-    models: Vec<(String, Vec<AltTexture>)>,
+    /// (model path, alternate textures) of the references drawn as static models, with
+    /// their cache keys made once on the read pool ([`ahead_keys`]): a cell waiting for its
+    /// models asks for them every frame ([`cell_ready`]). The list is fixed when the
+    /// listing is made, so the keys never go stale [design].
+    models: Vec<ReadyKey>,
     terrain: Option<TerrainPrep>,
     /// Its models were found all prepared.
     ready: bool,
@@ -1343,7 +1346,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
             }
             let warm = warm_cell_textures(warmer, lo, schema, None, waters);
             POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            CellAhead { models, terrain: None, ready: false, warm }
+            CellAhead { models: ahead_keys(models), terrain: None, ready: false, warm }
         });
         ahead.listing.insert(INTERIOR_KEY, task);
     }
@@ -1421,7 +1424,9 @@ fn read_ahead_cells_with(
     ahead.waiting.retain(|c, _| steps(c) <= ring);
     // Made for the first cell begun here, shared by the rest (`warm_cell_textures`).
     let mut warmer: Option<nvf_assets::TextureWarmer> = None;
-    let shared_overrides = overrides.filter(|m| !m.is_empty()).map(|m| std::sync::Arc::new(m.clone()));
+    // [design] The model overrides copied once for the listings begun here, and only when
+    // one begins: most frames begin none, and copying the map each frame was wasted.
+    let mut shared_overrides: Option<Option<std::sync::Arc<HashMap<u32, String>>>> = None;
     if start {
         for c in read_ahead_order(centre, inner, ring) {
             if skip(&c) || ahead.listing.contains_key(&c) || ahead.listed.contains_key(&c) || late() {
@@ -1437,7 +1442,7 @@ fn read_ahead_cells_with(
             // The water type its surface is drawn with (`spawn_water`), before any remap.
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
-            let cell_overrides = shared_overrides.clone();
+            let cell_overrides = shared_overrides.get_or_insert_with(|| overrides.filter(|m| !m.is_empty()).map(|m| std::sync::Arc::new(m.clone()))).clone();
             let task = nvf_assets::read_pool::spawn_measured(async move {
                 let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
@@ -1446,7 +1451,7 @@ fn read_ahead_cells_with(
                 let terrain = land.and_then(|l| prepare_terrain(lo, schema, l, c, tile, around, spec, draw));
                 let warm = warm_cell_textures(warmer, lo, schema, terrain.as_ref(), waters);
                 POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                CellAhead { models, terrain, ready: false, warm }
+                CellAhead { models: ahead_keys(models), terrain, ready: false, warm }
             });
             ahead.listing.insert(c, task);
         }
@@ -1463,10 +1468,17 @@ fn read_ahead_cells_with(
     for (c, mut a) in done {
         // Past the deadline its models are asked for when the cell is (`cell_ready`).
         if !late() {
-            a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));
+            a.ready = models.models_ready_keyed(&a.models);
         }
         ahead.listed.insert(c, a);
     }
+}
+
+/// The cache keys of a cell's models ([`cell_plan`]), in their order, made on the read pool
+/// with the listing so the frames the cell waits ask with them instead of building them
+/// anew ([`cell_ready`]).
+fn ahead_keys(models: Vec<(String, Vec<AltTexture>)>) -> Vec<ReadyKey> {
+    models.into_iter().map(|(path, swaps)| ReadyKey::new(&path, swaps)).collect()
 }
 
 /// Whether the cell `c`'s models are all prepared and its landscape and water textures
@@ -1479,7 +1491,7 @@ pub(crate) fn cell_ready(world: &WorldData, ahead: &mut ReadAhead, c: (i32, i32)
                 a.warm = None;
             }
             // Asked again: a model read ahead long ago may have been released since.
-            a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));
+            a.ready = models.models_ready_keyed(&a.models);
             a.ready && a.warm.is_none()
         }
         None => !ahead.listing.contains_key(&c) && world.grid_cell(c).is_none(),

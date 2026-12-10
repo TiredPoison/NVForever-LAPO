@@ -10,7 +10,7 @@ use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::geometry::{geometry, Geometry, MeshSource};
-use nvf_assets::model::{AltTexture, ModelCtx};
+use nvf_assets::model::{AltTexture, ModelCtx, ReadyKey};
 use nvf_assets::texture::levels::{self, Drawn, ImageSource};
 use nvf_assets::{GameData, ModelCache, NifMaterial, PreparedModel, TextureCache};
 use std::collections::{HashMap, HashSet};
@@ -440,6 +440,27 @@ fn what_is_not_there_is_an_error() {
         assert!(geometry(&bytes[..cut], schema, &[opaque]).is_err(), "cut at {cut}");
     }
     assert!(geometry(&[0xA5; 4096], schema, &[opaque]).is_err());
+}
+
+/// Asking with keys made ahead (a waiting cell's, `nvforever::world::cell_ready`) answers
+/// as asking with the paths does and makes the same one request: the path written in
+/// another case and with forward slashes is the same model.
+#[test]
+fn keys_made_ahead_ask_as_paths_do() {
+    let _turn = turn();
+    let mut game = Game::new("keyed");
+    let keys = [ReadyKey::new("Meshes/Room.NIF", Vec::new())];
+    game.ctx(|c| {
+        assert!(!c.models_ready_keyed(&keys) && c.cache.in_flight() == 1, "not prepared: asked of a worker");
+        assert!(!c.models_ready_keyed(&keys) && c.cache.in_flight() == 1, "asked again: no second request");
+        assert!(!c.models_ready([(PATH, &[][..])]) && c.cache.in_flight() == 1, "the path's ask finds the same request");
+        let start = std::time::Instant::now();
+        while c.take_fetched(0.0, None) == 0 {
+            assert!(start.elapsed().as_secs() < 60, "the worker is done");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(c.models_ready_keyed(&keys) && c.models_ready([(PATH, &[][..])]), "prepared: both say so");
+    });
 }
 
 /// The run's counters that loading a model moves.

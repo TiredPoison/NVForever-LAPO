@@ -1440,6 +1440,28 @@ fn model_key(path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture
     key
 }
 
+/// [design] One plain model of a list asked for again and again
+/// ([`ModelCtx::models_ready_keyed`]): its normalised path, alternate textures and cache key,
+/// made once. A cell waiting for its models asks every frame, and building the path and
+/// key anew for each of its references each time was an allocation per reference per
+/// frame. The key is the one [`ModelCtx::models_ready`] makes for the same path and list;
+/// it depends on nothing but them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyKey {
+    key: String,
+    path: String,
+    swaps: Vec<AltTexture>,
+}
+
+impl ReadyKey {
+    /// The key of the model at `path` drawn with `swaps` (none: the plain model).
+    pub fn new(path: &str, swaps: Vec<AltTexture>) -> Self {
+        let path = fnv_vfs::normalize(path);
+        let key = model_key(&path, false, false, &swaps);
+        Self { key, path, swaps }
+    }
+}
+
 #[derive(SystemParam)]
 pub struct ModelCtx<'w> {
     pub cache: ResMut<'w, ModelCache>,
@@ -1616,6 +1638,25 @@ impl ModelCtx<'_> {
                 continue;
             }
             self.fetch(key, path, false, swaps.to_vec(), &mut shared);
+        }
+        ready
+    }
+
+    /// [`Self::models_ready`] for keys made ahead ([`ReadyKey`]): the same answer and the
+    /// same requests in the same order, with nothing built for a model already prepared
+    /// or under way.
+    pub fn models_ready_keyed<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>) -> bool {
+        let mut ready = true;
+        let mut shared = None;
+        for k in wanted {
+            if self.cache.map.contains_key(&k.key) {
+                continue;
+            }
+            ready = false;
+            if self.cache.fetching.contains_key(&k.key) || self.cache.fetched.contains_key(&k.key) {
+                continue;
+            }
+            self.fetch(k.key.clone(), k.path.clone(), false, k.swaps.clone(), &mut shared);
         }
         ready
     }
@@ -2272,6 +2313,20 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    /// A key made ahead is the key `models_ready` makes for the same path and list, the
+    /// path written in any case or separator.
+    #[test]
+    fn a_key_made_ahead_is_the_key_asked_for() {
+        let swap = AltTexture { shape: "Door01".into(), index: 2, texture_set: 0x1234, textures: [Some(r"a\b.dds".into()), None, None, None, None, None] };
+        for (path, swaps) in [(r"Meshes/Clutter//Box.NIF", Vec::new()), (r"meshes\clutter\box.nif", vec![swap.clone()]), (r"\Meshes\Clutter\Box.nif", vec![swap])] {
+            let made = ReadyKey::new(path, swaps.clone());
+            let normal = fnv_vfs::normalize(path);
+            assert_eq!(made.key, model_key(&normal, false, false, &swaps), "{path}");
+            assert_eq!((made.path.as_str(), made.swaps.as_slice()), (normal.as_str(), swaps.as_slice()), "{path}");
+            assert_eq!(made, ReadyKey::new(path, swaps), "made again, the same");
+        }
+    }
 
     fn quad(z: f32, flip: bool) -> Mesh {
         let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
