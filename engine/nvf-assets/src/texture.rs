@@ -16,7 +16,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 use bevy::asset::AssetHandleProvider;
 use fnv_dds::{block_alpha, to_rgba8, Dds, Format};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The interpretation requested by a texture consumer. Linear data is never
@@ -392,6 +392,21 @@ pub fn set_anisotropy(clamp: u16) {
     ANISOTROPY.store(clamp.clamp(1, 16), Ordering::Relaxed);
 }
 
+/// How many of the largest mip levels every flat texture the cache makes from now on leaves
+/// out (#3780). Full size is 0; Half and Quarter are 1 and 2. [design: the levels left out
+/// are never uploaded, so the texture takes a quarter or a sixteenth of the video memory]
+static MIP_SKIP: AtomicU8 = AtomicU8::new(0);
+
+/// Set how many of the largest mip levels textures made from now on leave out (0, 1 or 2).
+pub fn set_mip_skip(skip: u8) {
+    MIP_SKIP.store(skip.min(2), Ordering::Relaxed);
+}
+
+/// How many of the largest mip levels textures made from now on leave out ([`set_mip_skip`]).
+pub fn mip_skip() -> u8 {
+    MIP_SKIP.load(Ordering::Relaxed)
+}
+
 pub fn sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
@@ -419,8 +434,31 @@ pub fn dds_image_top(bytes: &[u8], srgb: bool, bc_supported: bool) -> Result<Ima
     dds_texture(bytes, TextureUsage::from_srgb(srgb), bc_supported, true).map(|d| d.image)
 }
 
+/// The smallest longer side a texture's new largest level may have when levels are left
+/// out. [design: at 64 texels a level is a few KiB, so nothing is gained below it, and small
+/// icons and detail maps keep their look (#3780)]
+const MIP_SKIP_MIN_SIDE: u32 = 64;
+
+/// The fewest levels a texture keeps when levels are left out. [design: a chain this short
+/// was authored short on purpose (#3780)]
+const MIP_SKIP_MIN_LEVELS: u32 = 3;
+
+/// How many of its largest levels a texture of `levels` levels leaves out when `requested`
+/// are asked for: as many as leave [`MIP_SKIP_MIN_LEVELS`] levels and a largest level of at
+/// least [`MIP_SKIP_MIN_SIDE`] on its longer side.
+fn skip_levels(width: u32, height: u32, levels: u32, requested: u8) -> usize {
+    let mut skip = u32::from(requested.min(2));
+    while skip > 0 && (levels.saturating_sub(skip) < MIP_SKIP_MIN_LEVELS || (width.max(height) >> skip) < MIP_SKIP_MIN_SIDE) {
+        skip -= 1;
+    }
+    skip as usize
+}
+
 fn dds_texture(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool) -> Result<DecodedTexture, String> {
-    crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, top_only))
+    // Every level of the file: what calls this lays out by the file's own size (interface
+    // pictures, fonts) or builds its own picture from it. Only the cache's textures leave
+    // levels out (`decode`).
+    crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, top_only, 0))
 }
 
 /// The mean alpha (of 255) from which a normal map's alpha is not read as a specular mask:
@@ -457,7 +495,7 @@ fn alpha_unpainted(dds: &Dds) -> bool {
     px.iter().map(|p| f64::from(p[3])).sum::<f64>() / px.len() as f64 >= FULL_MASK_MEAN
 }
 
-fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool) -> Result<DecodedTexture, String> {
+fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool, skip: u8) -> Result<DecodedTexture, String> {
     let srgb = usage == TextureUsage::Color;
     let bytes = fnv_dds::normalize_dds(bytes).map_err(|e| e.to_string())?;
     let dds = Dds::parse(&bytes).map_err(|e| e.to_string())?;
@@ -468,7 +506,11 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
     if let Some(why) = fnv_dds::loader_refusal(&dds.header, dds.format, usage.loader_usage(), bc_supported) {
         return Err(why);
     }
-    let (w, h) = (dds.header.width, dds.header.height);
+    // A sheet of the largest level only never drops levels (#1439): the text layout needs
+    // the file's own top level.
+    let skip = if top_only { 0 } else { skip_levels(dds.header.width, dds.header.height, levels.len() as u32, skip) };
+    let (w, h) = dds.header.level_dims(skip as u32);
+    let levels = &levels[skip..];
     // The GPU takes block formats only when the top level's sides are multiples of 4.
     let aligned = w >= 4 && h >= 4 && w.is_multiple_of(4) && h.is_multiple_of(4);
     // The colour space follows the role, never a DX10 header's `_SRGB` code (#2981,
@@ -481,7 +523,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                 // parsed mip levels and the caller's diffuse/linear colour intent.
                 let mut out = Vec::new();
                 for (m, l) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
                     out.extend(fnv_dds::decode_blocks(dds.format, lw, lh, l).ok_or("block data too short")?);
                 }
                 (if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm }, out)
@@ -510,7 +552,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
                     let values = fnv_dds::decode_bc4(dds.format, lw, lh, level).ok_or("invalid BC4 block data")?;
                     if signed {
                         out.extend(values.into_iter().map(|v| (v * 127.0).round() as i8 as u8));
@@ -529,7 +571,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                 } else {
                     let mut out = Vec::new();
                     for (m, level) in levels.iter().enumerate() {
-                        let (lw, lh) = dds.header.level_dims(m as u32);
+                        let (lw, lh) = dds.header.level_dims((skip + m) as u32);
                         let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                         for [r, g] in pixels {
                             // Unsigned: the channels as stored; signed (-1..1): moved to 0..1.
@@ -548,7 +590,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
                     let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                     for [r, g] in pixels {
                         if usage == TextureUsage::Normal {
@@ -661,7 +703,8 @@ fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool) -> 
     if cube {
         dds_cube_image(bytes, usage == TextureUsage::Color, bc_supported).map(DecodedTexture::from)
     } else {
-        dds_texture(bytes, usage, bc_supported, false)
+        // The cache's flat textures are the ones the texture size setting shrinks (#3780).
+        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, mip_skip()))
     }
 }
 
@@ -2918,5 +2961,83 @@ mod dx10_tests {
         assert!(images.contains(&h));
         assert!(cache.alpha_height_with(true, "landscape\\flat.dds", &data, &mut images, None).is_none());
         assert_eq!(cache.failures.len(), 0, "flat alpha is not a texture failure");
+    }
+}
+
+#[cfg(test)]
+mod mip_skip_tests {
+    use super::bc5_tests::dds;
+    use super::*;
+
+    /// A DXT1 file of `side` x `side` with a full chain, each level's bytes its own index + 1.
+    fn dxt1_chain(side: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let count = 32 - side.leading_zeros();
+        let levels: Vec<Vec<u8>> = (0..count)
+            .map(|m| {
+                let blocks = ((side >> m).max(1)).div_ceil(4) as usize;
+                vec![m as u8 + 1; blocks * blocks * 8]
+            })
+            .collect();
+        (dds(b"DXT1", side, side, count, &levels.concat()), levels)
+    }
+
+    fn load(bytes: &[u8], top_only: bool, skip: u8) -> Image {
+        dds_image_unguarded(bytes, TextureUsage::Color, true, top_only, skip).unwrap().image
+    }
+
+    #[test]
+    fn levels_left_out_keep_three_levels_and_sixty_four_texels() {
+        assert_eq!(skip_levels(1024, 1024, 11, 0), 0);
+        assert_eq!(skip_levels(1024, 1024, 11, 1), 1);
+        assert_eq!(skip_levels(1024, 1024, 11, 2), 2);
+        assert_eq!(skip_levels(1024, 1024, 11, 9), 2, "never more than a quarter");
+        assert_eq!(skip_levels(128, 128, 8, 2), 1, "64 is the smallest new side");
+        assert_eq!(skip_levels(64, 64, 7, 2), 0);
+        assert_eq!(skip_levels(1024, 16, 11, 2), 2, "the longer side counts");
+        assert_eq!(skip_levels(1024, 1024, 4, 2), 1, "three levels stay");
+        assert_eq!(skip_levels(1024, 1024, 3, 2), 0);
+        assert_eq!(skip_levels(1024, 1024, 1, 1), 0);
+    }
+
+    #[test]
+    fn half_size_uploads_the_files_lower_levels_unchanged() {
+        let (bytes, levels) = dxt1_chain(256);
+        let img = load(&bytes, false, 1);
+        assert_eq!((img.width(), img.height()), (128, 128));
+        assert_eq!(img.texture_descriptor.mip_level_count, levels.len() as u32 - 1);
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Bc1RgbaUnormSrgb);
+        assert_eq!(img.data.as_deref(), Some(levels[1..].concat().as_slice()));
+        let quarter = load(&bytes, false, 2);
+        assert_eq!((quarter.width(), quarter.texture_descriptor.mip_level_count), (64, levels.len() as u32 - 2));
+        assert_eq!(quarter.data.as_deref(), Some(levels[2..].concat().as_slice()));
+    }
+
+    #[test]
+    fn full_size_is_the_whole_file() {
+        let (bytes, levels) = dxt1_chain(256);
+        let img = load(&bytes, false, 0);
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (256, levels.len() as u32));
+        assert_eq!(img.data.as_deref(), Some(levels.concat().as_slice()));
+    }
+
+    #[test]
+    fn a_small_texture_and_a_top_only_sheet_leave_nothing_out() {
+        let (small, levels) = dxt1_chain(64);
+        let img = load(&small, false, 2);
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (64, levels.len() as u32));
+        let (sheet, levels) = dxt1_chain(256);
+        let top = load(&sheet, true, 2);
+        assert_eq!((top.width(), top.texture_descriptor.mip_level_count), (256, 1));
+        assert_eq!(top.data.as_deref(), Some(levels[0].as_slice()));
+    }
+
+    #[test]
+    fn levels_decoded_on_the_cpu_are_the_lower_ones_too() {
+        let (bytes, levels) = dxt1_chain(256);
+        let img = dds_image_unguarded(&bytes, TextureUsage::Color, false, false, 1).unwrap().image;
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (128, levels.len() as u32 - 1));
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+        let texels: usize = (1..levels.len()).map(|m| ((256usize >> m).max(1)).pow(2)).sum();
+        assert_eq!(img.data.as_ref().map(Vec::len), Some(texels * 4));
     }
 }
