@@ -1635,7 +1635,7 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
-        let task = crate::read_pool::read_pool().spawn(async move {
+        let task = crate::read_pool::spawn_measured(async move {
             let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
             (m, sink.out)
         });

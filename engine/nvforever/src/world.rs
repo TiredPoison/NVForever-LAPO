@@ -1336,7 +1336,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
         let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
         let cell_water = cell.has_water().then_some(cell.water_type).flatten();
         let warmer = models.texture_warmer();
-        let task = nvf_assets::read_pool::read_pool().spawn(async move {
+        let task = nvf_assets::read_pool::spawn_measured(async move {
             let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
@@ -1438,7 +1438,7 @@ fn read_ahead_cells_with(
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
             let cell_overrides = shared_overrides.clone();
-            let task = nvf_assets::read_pool::read_pool().spawn(async move {
+            let task = nvf_assets::read_pool::spawn_measured(async move {
                 let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
@@ -1498,7 +1498,7 @@ fn warm_cell_textures(warmer: nvf_assets::TextureWarmer, lo: &'static LoadOrder<
     if land.is_empty() && waters.is_empty() {
         return None;
     }
-    Some(nvf_assets::read_pool::read_pool().spawn(async move {
+    Some(nvf_assets::read_pool::spawn_measured(async move {
         for (diffuse, normal) in &land {
             warmer.colour(diffuse);
             if let Some(n) = normal.as_deref() {
@@ -1685,6 +1685,13 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
     info!(
         "streaming summary: {} cells loaded ({:.0} ms on the main thread), spread over {} frames; {} waited for their read-ahead, {} drawn before it was done; {} models cached, {} in flight; {} late-mesh marks",
         s.cells_loaded, s.load_ms, s.spawn_frames, s.cells_waited, s.cells_forced, models.held(), models.in_flight(), late.marked
+    );
+    // How long the streaming reads waited for a read-pool thread since the last such line
+    // (the cell listings, read-ahead and model reads: `read_pool::spawn_measured`).
+    let pool = nvf_assets::read_pool::take_stats();
+    info!(
+        "read pool: {} streaming reads began, waited {:.1} ms on average and {:.1} ms at worst; at most {} queued, {} now",
+        pool.started, pool.wait_ms_mean, pool.wait_ms_worst, pool.queued_peak, pool.queued_now
     );
     info!("{}", nvf_assets::tangents::summary());
     // Shapes that asked to be blended and are drawn opaque (#3230).
