@@ -15,6 +15,7 @@ use crate::material_anim::{MaterialSlot, RigMaterials};
 use crate::data::GameData;
 use crate::nif_material::NifMaterial;
 use crate::nif_spawn::{affine, is_editor_marker, shaded_model, shape_material_with, shape_props, to_bevy, AdmittedShape, NumericRejections, StoreTextures, TextureSource};
+use crate::read_pool::ReadPriority;
 use crate::texture::{worker_texture, worker_texture_exact, TextureCache, TextureSnapshot, TextureUsage, WorkerTextures};
 use bevy::asset::AssetHandleProvider;
 use bevy::image::CompressedImageFormats;
@@ -998,6 +999,9 @@ pub struct ModelCache {
     /// Models prepared on worker threads ([`ModelCtx::models_ready`]) by cache key: the
     /// work under way, and the work done that waits for [`ModelCtx::take_fetched`].
     fetching: HashMap<String, Task<Fetched>>,
+    /// The read pool's tickets of the work in `fetching` asked for here ([`ModelCtx::fetch`]),
+    /// to move it up or give it up while it waits for a thread.
+    tickets: HashMap<String, crate::read_pool::ReadTicket>,
     fetched: HashMap<String, Fetched>,
     /// Worker completions and main-thread take-ins counted so far ([`Self::pool_completions`]).
     pool_done: u64,
@@ -1028,6 +1032,32 @@ impl ModelCache {
     /// Models being prepared on worker threads or waiting to be taken in.
     pub fn in_flight(&self) -> usize {
         self.fetching.len() + self.fetched.len()
+    }
+
+    /// [design] Give up the models of `gone` (the cells the streamer let go of) still waiting
+    /// for a read-pool thread, unless `kept` (the cells it still reads ahead) asks for them
+    /// too: their work is dropped without running. One begun runs to its end and is taken in
+    /// as before. Another asker that still wants one (a ring cell, a distant object) asks
+    /// for it again the next time it looks and is queued anew. The number given up.
+    pub fn give_up_keyed<'k>(&mut self, gone: impl IntoIterator<Item = &'k ReadyKey>, kept: impl IntoIterator<Item = &'k ReadyKey>) -> usize {
+        if self.tickets.is_empty() {
+            return 0;
+        }
+        let kept: std::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
+        let mut n = 0;
+        for k in gone {
+            if kept.contains(k.key.as_str()) {
+                continue;
+            }
+            let Some(ticket) = self.tickets.get(&k.key).copied() else { continue };
+            if ticket.cancel() {
+                // Dropping the task with its ticket given up: the job never begins.
+                self.fetching.remove(&k.key);
+                self.tickets.remove(&k.key);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Monotonic progress counter for worker-prepared models: [`ModelCtx::take_fetched`]
@@ -1739,7 +1769,7 @@ impl ModelCtx<'_> {
             return Some(self.take_in(key, f));
         }
         if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
         }
         None
     }
@@ -1751,7 +1781,7 @@ impl ModelCtx<'_> {
         let key = model_key(&path, true, false, &[]);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
         }
     }
 
@@ -1816,7 +1846,7 @@ impl ModelCtx<'_> {
             if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
                 continue;
             }
-            self.fetch(key, path, false, swaps.to_vec(), &mut shared);
+            self.fetch(key, path, false, swaps.to_vec(), &mut shared, ReadPriority::default());
         }
         ready
     }
@@ -1825,6 +1855,17 @@ impl ModelCtx<'_> {
     /// same requests in the same order, with nothing built for a model already prepared
     /// or under way.
     pub fn models_ready_keyed<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>) -> bool {
+        self.ready_keyed(wanted, None)
+    }
+
+    /// [`Self::models_ready_keyed`] asked with `priority` (the streamer's, by how soon the
+    /// cell is needed): new requests take their turn on the read pool by it, and one still
+    /// waiting for a thread is moved up to it if it comes first.
+    pub fn models_ready_keyed_at<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>, priority: ReadPriority) -> bool {
+        self.ready_keyed(wanted, Some(priority))
+    }
+
+    fn ready_keyed<'k>(&mut self, wanted: impl IntoIterator<Item = &'k ReadyKey>, priority: Option<ReadPriority>) -> bool {
         let mut ready = true;
         let mut shared = None;
         for k in wanted {
@@ -1832,18 +1873,25 @@ impl ModelCtx<'_> {
                 continue;
             }
             ready = false;
-            if self.cache.fetching.contains_key(&k.key) || self.cache.fetched.contains_key(&k.key) {
+            if self.cache.fetching.contains_key(&k.key) {
+                if let Some((p, ticket)) = priority.zip(self.cache.tickets.get(&k.key)) {
+                    ticket.raise(p);
+                }
                 continue;
             }
-            self.fetch(k.key.clone(), k.path.clone(), false, k.swaps.clone(), &mut shared);
+            if self.cache.fetched.contains_key(&k.key) {
+                continue;
+            }
+            self.fetch(k.key.clone(), k.path.clone(), false, k.swaps.clone(), &mut shared, priority.unwrap_or_default());
         }
         ready
     }
 
     /// Prepare the model at `path` (normalised) on a worker thread under `key`, taken in
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
-    /// on the first call and reused for the rest of a batch.
-    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>) {
+    /// on the first call and reused for the rest of a batch. `priority`: its turn on the read
+    /// pool (`crate::read_pool`).
+    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>, priority: ReadPriority) {
         if shared.is_none() {
             let providers = Providers {
                 meshes: self.meshes.get_handle_provider(),
@@ -1859,11 +1907,12 @@ impl ModelCtx<'_> {
         // (`SharedGeometry`).
         let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
-        let task = crate::read_pool::spawn_measured(async move {
+        let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
             let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps, &mut share);
             crate::read_pool::record_ready(asked);
             (m, sink.out, share.drawn)
         });
+        self.cache.tickets.insert(key.clone(), ticket);
         self.cache.fetching.insert(key, task);
     }
 
@@ -1956,6 +2005,7 @@ impl ModelCtx<'_> {
         let mut done = 0;
         cache.fetching.retain(|key, task| match check_ready(task) {
             Some(f) => {
+                cache.tickets.remove(key);
                 cache.fetched.insert(key.clone(), f);
                 done += 1;
                 false
