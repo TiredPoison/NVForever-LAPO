@@ -14,9 +14,9 @@ use bevy::image::{
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
 use bevy::asset::AssetHandleProvider;
-use fnv_dds::{block_alpha, to_rgba8, Dds, Format};
+use fnv_dds::{block_alpha, to_rgba8, Dds, DdsHeader, DdsLevels, Format};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The interpretation requested by a texture consumer. Linear data is never
@@ -73,13 +73,40 @@ struct DecodedTexture {
     /// The file's own format, before any decode on the CPU (`None`: not decoded from a DDS
     /// file here). An authored `_p` is judged by it (`crate::authored::note_source`).
     source: Option<Format>,
+    /// Levels in the file, and the file's index of the image's largest level (the levels
+    /// above it left out); 0 and 0 for an image not decoded from a flat DDS file here.
+    file_levels: u32,
+    top_level: u32,
+    /// The file's residency record ([`Residency`]): filled in by the cache's loads of flat
+    /// textures only ([`load_file`]).
+    residency: Option<Residency>,
 }
 
 impl From<Image> for DecodedTexture {
     fn from(image: Image) -> Self {
         let lacks_alpha = crate::nif_spawn::format_lacks_alpha(image.texture_descriptor.format);
-        Self { image, lacks_alpha, srgb_code: false, source: None }
+        Self { image, lacks_alpha, srgb_code: false, source: None, file_levels: 0, top_level: 0, residency: None }
     }
+}
+
+/// A cached flat texture's residency record: what a later change of its resolution in place
+/// needs to know of its file, kept beside the cache's entry ([`TextureCache::residency`]).
+/// Only filled in; nothing acts on it yet [design].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Residency {
+    /// The VFS path of the file read (the cache key's path, resolved: [`resolved_path`]).
+    pub path: String,
+    /// The kind of source the file lies in; `None` when no source has the path (bytes handed
+    /// in by [`TextureCache::offer`] for a path not mounted, as tests do).
+    pub source: Option<fnv_vfs::SourceKind>,
+    /// Mip levels in the file.
+    pub file_levels: u32,
+    /// The file's index of the largest level loaded now (0: the file's own top level).
+    pub top_level: u32,
+    /// The levels the Texture size setting leaves out at load (0 Full, 1 Half, 2 Quarter):
+    /// the largest level a texture is ever to be loaded at. A small texture may keep levels
+    /// above it ([`skip_levels`]), so `top_level` can be less.
+    pub floor: u32,
 }
 
 type CachedTexture = (Handle<Image>, TextureFormat, bool);
@@ -102,6 +129,9 @@ pub struct TextureCache {
     /// when it changed ([`Self::snapshot`]).
     generation: u64,
     pub failures: Vec<String>,
+    /// The residency record of each flat texture held, by the same key as `map` and
+    /// `clamped` ([`Self::residency`]); dropped with the last of its entries.
+    residency: HashMap<(String, TextureUsage), Residency>,
 }
 
 impl TextureCache {
@@ -109,6 +139,19 @@ impl TextureCache {
     /// alpha of ([`WorkerTextures::solid_texels`]).
     pub fn worker_textures(&self) -> Arc<WorkerTextures> {
         self.workers.clone()
+    }
+
+    /// The residency record ([`Residency`]) of the flat texture held at the cache key's
+    /// resolved `path` in role `usage`: `None` for one not held, a cube map, an alpha height
+    /// and a failure.
+    pub fn residency(&self, path: &str, usage: TextureUsage) -> Option<&Residency> {
+        self.residency.get(&(path.to_string(), usage))
+    }
+
+    /// Drop the residency records whose entries are all gone.
+    fn prune_residency(&mut self) {
+        let (map, clamped) = (&self.map, &self.clamped);
+        self.residency.retain(|k, _| map.get(k).is_some_and(Option::is_some) || clamped.get(k).is_some_and(Option::is_some));
     }
 }
 
@@ -151,6 +194,8 @@ struct WorkerTexture {
     image: Option<Image>,
     /// When the image went into the store (real seconds); `None` while it waits.
     stored_at: Option<f64>,
+    /// The file's residency record, for the cache's entry ([`TextureCache::residency`]).
+    residency: Option<Residency>,
 }
 
 /// Seconds a worker texture's entry stays after its image went into the store.
@@ -203,8 +248,7 @@ fn worker_texture_key(
     let usage = key.1;
     workers.load_once(key, images, |key_path| {
         let (path, cube) = split_cube(key_path);
-        let bytes = data.read(path).ok_or_else(|| "not in any archive".to_string())?;
-        let mut decoded = decode(&bytes, cube, usage, bc_supported)?;
+        let mut decoded = load_file(data, path, cube, usage, bc_supported, None, mip_skip())?;
         decoded.image.texture_descriptor.label = Some(folder_label(path));
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
         let size = decoded.image.texture_descriptor.size;
@@ -289,7 +333,7 @@ impl TextureWarmer {
             match crate::guard::guarded(|| alpha_height_image(&bytes)) {
                 Ok(Some(mut image)) => {
                     image.texture_descriptor.label = Some(folder_label(path));
-                    Ok(DecodedTexture { image, lacks_alpha: true, srgb_code: false, source: None })
+                    Ok(DecodedTexture { image, lacks_alpha: true, srgb_code: false, source: None, file_levels: 0, top_level: 0, residency: None })
                 }
                 Ok(None) => Err(String::new()),
                 Err(e) => Err(e),
@@ -357,6 +401,7 @@ impl WorkerTextures {
             lacks_alpha: decoded.lacks_alpha,
             image: Some(decoded.image),
             stored_at: None,
+            residency: decoded.residency,
         });
         Some(shared(w))
     }
@@ -473,49 +518,75 @@ fn dds_texture(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: 
 /// as silvery foil (#6232)].
 pub const FULL_MASK_MEAN: f64 = 250.0;
 
+/// The level a normal map's alpha is measured on ([`alpha_unpainted`]): the file's smallest
+/// level of at least 4 × 4 texels, `None` when even the largest is smaller.
+fn alpha_probe_level(header: &DdsHeader) -> Option<u32> {
+    (0..header.levels()).rev().find(|&m| {
+        let (w, h) = header.level_dims(m);
+        w >= 4 && h >= 4
+    })
+}
+
 /// Whether a normal map's alpha is all but full ([`FULL_MASK_MEAN`]), measured on its
 /// smallest level of at least 4 × 4 texels (a mip level keeps the top level's mean).
-/// Formats this cannot decode on the CPU (BC7) count as painted.
-fn alpha_unpainted(dds: &Dds) -> bool {
-    let Some(levels) = dds.levels.first() else { return false };
-    let Some(m) = (0..levels.len()).rev().find(|&m| {
-        let (w, h) = dds.header.level_dims(m as u32);
-        w >= 4 && h >= 4
-    }) else {
-        return false;
+/// Formats this cannot decode on the CPU (BC7) count as painted. An error when that level
+/// is one `t` does not hold (a file read in part: [`read_kept_levels`] reads it).
+fn alpha_unpainted(t: &DdsLevels) -> Result<bool, String> {
+    let Some(m) = alpha_probe_level(&t.header) else { return Ok(false) };
+    let Some(level) = (m as usize).checked_sub(t.first as usize).and_then(|i| t.levels.get(i)) else {
+        return Err(format!("level {m}, which the alpha is measured on, was not read"));
     };
-    let (w, h) = dds.header.level_dims(m as u32);
-    let rgba = match dds.format {
-        Format::Dxt3 | Format::Dxt5 => fnv_dds::decode_blocks(dds.format, w, h, levels[m]),
+    let (w, h) = t.header.level_dims(m);
+    let rgba = match t.format {
+        Format::Dxt3 | Format::Dxt5 => fnv_dds::decode_blocks(t.format, w, h, level),
         Format::Dxt1 | Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7 => None,
-        other => to_rgba8(other, levels[m]),
+        other => to_rgba8(other, level),
     };
-    let Some(rgba) = rgba.filter(|p| p.len() >= 4) else { return false };
+    let Some(rgba) = rgba.filter(|p| p.len() >= 4) else { return Ok(false) };
     let px = rgba.as_chunks::<4>().0;
-    px.iter().map(|p| f64::from(p[3])).sum::<f64>() / px.len() as f64 >= FULL_MASK_MEAN
+    Ok(px.iter().map(|p| f64::from(p[3])).sum::<f64>() / px.len() as f64 >= FULL_MASK_MEAN)
 }
 
 fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool, skip: u8) -> Result<DecodedTexture, String> {
-    let srgb = usage == TextureUsage::Color;
     let bytes = fnv_dds::normalize_dds(bytes).map_err(|e| e.to_string())?;
     let dds = Dds::parse(&bytes).map_err(|e| e.to_string())?;
-    let levels = if top_only { &dds.levels[0][..1] } else { &dds.levels[0][..] };
-    colour_shape_ok(&dds, levels.len() as u32)?;
+    decode_levels(&dds.tail(0), usage, bc_supported, top_only, skip)
+}
+
+/// The image of a flat texture's levels in role `usage`: `t` holds the file's levels from
+/// `t.first` down, all of them for a whole read ([`Dds::tail`] of 0) and the ones the Texture
+/// size setting keeps for a read in part ([`read_kept_levels`]); the same levels give the
+/// same image either way. `skip` levels are left out as [`skip_levels`] decides; a level the
+/// image needs that `t` does not hold is an error (the read in part then reads whole).
+fn decode_levels(t: &DdsLevels, usage: TextureUsage, bc_supported: bool, top_only: bool, skip: u8) -> Result<DecodedTexture, String> {
+    let srgb = usage == TextureUsage::Color;
+    let file_levels = t.file_levels();
+    let first = t.first as usize;
+    if top_only && first > 0 {
+        return Err("the largest level was not read".into());
+    }
+    // [`colour_shape_ok`]'s rule, by the header.
+    if let Some(why) = fnv_dds::flat_shape_refusal(&t.header, if top_only { 1 } else { file_levels }) {
+        return Err(why);
+    }
     // The refusals by format and role: fnv-dds `loader_refusal`, shared with `fnvtool pbr
     // survey`. What follows decodes only what it lets through.
-    if let Some(why) = fnv_dds::loader_refusal(&dds.header, dds.format, usage.loader_usage(), bc_supported) {
+    if let Some(why) = fnv_dds::loader_refusal(&t.header, t.format, usage.loader_usage(), bc_supported) {
         return Err(why);
     }
     // A sheet of the largest level only never drops levels (#1439): the text layout needs
     // the file's own top level.
-    let skip = if top_only { 0 } else { skip_levels(dds.header.width, dds.header.height, levels.len() as u32, skip) };
-    let (w, h) = dds.header.level_dims(skip as u32);
-    let levels = &levels[skip..];
+    let skip = if top_only { 0 } else { skip_levels(t.header.width, t.header.height, file_levels, skip) };
+    if skip < first {
+        return Err(format!("levels from {skip} are needed and only those from {first} were read"));
+    }
+    let (w, h) = t.header.level_dims(skip as u32);
+    let levels = if top_only { &t.levels[..1] } else { &t.levels[skip - first..] };
     // The GPU takes block formats only when the top level's sides are multiples of 4.
     let aligned = w >= 4 && h >= 4 && w.is_multiple_of(4) && h.is_multiple_of(4);
     // The colour space follows the role, never a DX10 header's `_SRGB` code (#2981,
     // dds.md §6): legacy files state none, and the hint is only reported.
-    let (format, data) = match dds.format {
+    let (format, data) = match t.format {
         Format::Dxt1 | Format::Dxt3 | Format::Dxt5 => {
             if !bc_supported || !aligned {
                 // Reuse the bounded DDS decoder when BC sampling is unavailable, or
@@ -523,12 +594,12 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                 // parsed mip levels and the caller's diffuse/linear colour intent.
                 let mut out = Vec::new();
                 for (m, l) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
-                    out.extend(fnv_dds::decode_blocks(dds.format, lw, lh, l).ok_or("block data too short")?);
+                    let (lw, lh) = t.header.level_dims((skip + m) as u32);
+                    out.extend(fnv_dds::decode_blocks(t.format, lw, lh, l).ok_or("block data too short")?);
                 }
                 (if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm }, out)
             } else {
-                let f = match (dds.format, srgb) {
+                let f = match (t.format, srgb) {
                     (Format::Dxt1, true) => TextureFormat::Bc1RgbaUnormSrgb,
                     (Format::Dxt1, false) => TextureFormat::Bc1RgbaUnorm,
                     (Format::Dxt3, true) => TextureFormat::Bc2RgbaUnormSrgb,
@@ -546,14 +617,14 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
         }
         // One channel: linear data only (a height or a mask), never a colour or a normal.
         Format::Bc4U | Format::Bc4S => {
-            let signed = dds.format == Format::Bc4S;
+            let signed = t.format == Format::Bc4S;
             if bc_supported && aligned {
                 (if signed { TextureFormat::Bc4RSnorm } else { TextureFormat::Bc4RUnorm }, levels.concat())
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
-                    let values = fnv_dds::decode_bc4(dds.format, lw, lh, level).ok_or("invalid BC4 block data")?;
+                    let (lw, lh) = t.header.level_dims((skip + m) as u32);
+                    let values = fnv_dds::decode_bc4(t.format, lw, lh, level).ok_or("invalid BC4 block data")?;
                     if signed {
                         out.extend(values.into_iter().map(|v| (v * 127.0).round() as i8 as u8));
                     } else {
@@ -564,15 +635,15 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             }
         }
         Format::Bc5U | Format::Bc5S => {
-            let signed = dds.format == Format::Bc5S;
+            let signed = t.format == Format::Bc5S;
             if usage == TextureUsage::NormalTwoChannel {
                 if !signed && bc_supported && aligned {
                     (TextureFormat::Bc5RgUnorm, levels.concat())
                 } else {
                     let mut out = Vec::new();
                     for (m, level) in levels.iter().enumerate() {
-                        let (lw, lh) = dds.header.level_dims((skip + m) as u32);
-                        let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
+                        let (lw, lh) = t.header.level_dims((skip + m) as u32);
+                        let pixels = fnv_dds::decode_bc5(t.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                         for [r, g] in pixels {
                             // Unsigned: the channels as stored; signed (-1..1): moved to 0..1.
                             let (r, g) = if signed { (r * 0.5 + 0.5, g * 0.5 + 0.5) } else { (r, g) };
@@ -590,8 +661,8 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims((skip + m) as u32);
-                    let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
+                    let (lw, lh) = t.header.level_dims((skip + m) as u32);
+                    let pixels = fnv_dds::decode_bc5(t.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                     for [r, g] in pixels {
                         if usage == TextureUsage::Normal {
                             let [x, y] = if signed { [r, g] } else { [r * 2.0 - 1.0, g * 2.0 - 1.0] };
@@ -629,12 +700,20 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
     // uploaded as blocks; a legacy odd-sized DXT1 keeps main's classification (alpha
     // read as a mask) unchanged. A normal map whose alpha is all but full holds no mask
     // either ([`FULL_MASK_MEAN`]).
-    let lacks_alpha = (usage == TextureUsage::Normal && alpha_unpainted(&dds))
-        || dds.alpha_opaque()
-        || matches!(dds.format, Format::Bc5U | Format::Bc5S | Format::Bc4U | Format::Bc4S)
-        || (dds.format == Format::Dxt1 && dds.header.dx10.is_some())
+    let lacks_alpha = (usage == TextureUsage::Normal && alpha_unpainted(t)?)
+        || t.header.alpha_opaque()
+        || matches!(t.format, Format::Bc5U | Format::Bc5S | Format::Bc4U | Format::Bc4S)
+        || (t.format == Format::Dxt1 && t.header.dx10.is_some())
         || crate::nif_spawn::format_lacks_alpha(format);
-    Ok(DecodedTexture { image: img, lacks_alpha, srgb_code: dds.srgb_hint() == Some(true), source: Some(dds.format) })
+    Ok(DecodedTexture {
+        image: img,
+        lacks_alpha,
+        srgb_code: t.header.srgb_hint() == Some(true),
+        source: Some(t.format),
+        file_levels,
+        top_level: skip as u32,
+        residency: None,
+    })
 }
 
 fn normal_byte(value: f32) -> u8 {
@@ -698,13 +777,138 @@ fn cube_key(path: String, cube: bool) -> String {
 }
 
 /// The file's image for a cache key: a cube map ([`dds_cube_image`]) for a key that asks
-/// for one, else [`dds_texture`] for the usage.
-fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool) -> Result<DecodedTexture, String> {
+/// for one, else [`dds_texture`] for the usage with `skip` levels left out (the Texture size
+/// setting, [`mip_skip`]).
+fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, skip: u8) -> Result<DecodedTexture, String> {
     if cube {
         dds_cube_image(bytes, usage == TextureUsage::Color, bc_supported).map(DecodedTexture::from)
     } else {
         // The cache's flat textures are the ones the texture size setting shrinks (#3780).
-        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, mip_skip()))
+        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, skip))
+    }
+}
+
+/// The image for a cache key's file (`file`: its resolved path, a cube map's without
+/// [`CUBE_KEY`]), with `skip` levels left out of a flat texture (the Texture size setting,
+/// [`mip_skip`]). Bytes read ahead (`ahead`, [`TextureCache::offer`]) are decoded as they
+/// are. Otherwise, when the setting leaves levels out of a flat texture, only the levels kept
+/// are read ([`read_kept_levels`]); when that does not apply or fails, the file is read whole
+/// and decoded as before, so the image is the same either way. A flat texture's image comes
+/// with its residency record ([`Residency`]).
+fn load_file(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_supported: bool, ahead: Option<Vec<u8>>, skip: u8) -> Result<DecodedTexture, String> {
+    let kept = if ahead.is_none() && !cube && skip > 0 {
+        let _span = bevy::log::info_span!("texture::read_kept").entered();
+        read_kept_levels(data, file, usage, bc_supported, skip)
+    } else {
+        None
+    };
+    let mut decoded = match kept {
+        Some(decoded) => decoded,
+        None => {
+            let read_span = bevy::log::info_span!("texture::read").entered();
+            let read = ahead.or_else(|| data.read(file));
+            drop(read_span);
+            let _decode_span = bevy::log::info_span!("texture::decode").entered();
+            let bytes = read.ok_or_else(|| "not in any archive".to_string())?;
+            decode(&bytes, cube, usage, bc_supported, skip)?
+        }
+    };
+    if !cube {
+        decoded.residency = Some(Residency {
+            path: file.to_string(),
+            source: data.vfs.source_kind(file),
+            file_levels: decoded.file_levels,
+            top_level: decoded.top_level,
+            floor: u32::from(skip),
+        });
+    }
+    Ok(decoded)
+}
+
+/// Flat textures loaded by reading only the levels the Texture size setting keeps
+/// ([`read_kept_levels`]), the bytes of the larger levels left unread on disk by that, and
+/// the reads in part that fell back to a whole read. For [`ranged_summary`].
+static RANGED_LOADS: AtomicU64 = AtomicU64::new(0);
+static RANGED_UNREAD: AtomicU64 = AtomicU64::new(0);
+static RANGED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// One line of what reading the kept levels alone did over the run: `textures read in part:
+/// 812 loaded from their kept levels, 431.2 MiB left unread; 3 read whole after all`.
+pub fn ranged_summary() -> String {
+    format!(
+        "textures read in part: {} loaded from their kept levels, {:.1} MiB left unread; {} read whole after all",
+        RANGED_LOADS.load(Ordering::Relaxed),
+        RANGED_UNREAD.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+        RANGED_FALLBACKS.load(Ordering::Relaxed)
+    )
+}
+
+/// The image of the flat texture at `file` with `skip` levels left out (`skip` > 0), read in
+/// part: the headers first (one read of [`fnv_dds::HEADER_FETCH_LEN`] bytes), then the bytes
+/// of the levels kept, from the first one kept to the end of the chain (a file stores its
+/// largest level first, docs/spec-notes/dds.md). The image equals [`decode`]'s of the whole
+/// file ([`decode_levels`] takes the same levels).
+///
+/// `None` sends the caller to the whole read: when no source has the file (the whole read
+/// says so), when the test aid names it ([`GameData::read_range`]), when the setting leaves
+/// no level of this texture out (a small one: [`skip_levels`]) and when the file is a
+/// compressed archive entry [design: there is no reading a part of a zlib stream, so a read
+/// in part inflates the whole entry; two reads would inflate it twice where one whole read
+/// inflates it once]. Any failure of the read in part (a header not read here, a short file,
+/// a level that does not decode) also falls back, with one debug line, so no texture fails
+/// to load that the whole read loads; the whole read then reports a broken file as before.
+fn read_kept_levels(data: &GameData, file: &str, usage: TextureUsage, bc_supported: bool, skip: u8) -> Option<DecodedTexture> {
+    if data.vfs.source_kind(file)? == fnv_vfs::SourceKind::Compressed {
+        return None;
+    }
+    let fall_back = |why: String| {
+        RANGED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        debug!("texture size: {file} read whole ({why})");
+        None
+    };
+    let head = match data.read_range(file, 0, fnv_dds::HEADER_FETCH_LEN)? {
+        Ok((head, _)) => head,
+        Err(e) => return fall_back(format!("header: {e}")),
+    };
+    let layout = match fnv_dds::DdsLayout::from_header(&head, None) {
+        Ok(layout) => layout,
+        Err(e) => return fall_back(e.to_string()),
+    };
+    let [face] = layout.levels.as_slice() else {
+        return fall_back(format!("{} faces", layout.levels.len()));
+    };
+    let header = &layout.header;
+    let kept = skip_levels(header.width, header.height, header.levels(), skip) as u32;
+    // A normal map's alpha is measured on a small level, which may lie above the levels kept
+    // when one side is short (`alpha_unpainted`): it is read too, and not uploaded.
+    let first = match usage {
+        TextureUsage::Normal => alpha_probe_level(header).map_or(kept, |m| m.min(kept)),
+        _ => kept,
+    };
+    if first == 0 {
+        return None;
+    }
+    let (Some(from), Some(last)) = (face.get(first as usize), face.last()) else {
+        return fall_back(format!("level {first} of {}", face.len()));
+    };
+    let Ok(len) = usize::try_from(last.end - from.start) else {
+        return fall_back("levels too long".into());
+    };
+    let body = match data.read_range(file, from.start, len)? {
+        Ok((body, _)) => body,
+        Err(e) => return fall_back(format!("levels: {e}")),
+    };
+    let levels = match DdsLevels::from_parts(&head, first, &body) {
+        Ok(levels) => levels,
+        Err(e) => return fall_back(e.to_string()),
+    };
+    match crate::guard::guarded(|| decode_levels(&levels, usage, bc_supported, false, skip)) {
+        Ok(decoded) => {
+            RANGED_LOADS.fetch_add(1, Ordering::Relaxed);
+            RANGED_UNREAD.fetch_add(from.start.saturating_sub(fnv_dds::HEADER_FETCH_LEN as u64), Ordering::Relaxed);
+            Some(decoded)
+        }
+        Err(e) => fall_back(e),
     }
 }
 
@@ -903,6 +1107,9 @@ impl TextureCache {
         for ((p, usage, clamp), _) in &drop {
             (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
         }
+        if !drop.is_empty() {
+            self.prune_residency();
+        }
         self.generation += u64::from(!drop.is_empty());
         drop.len()
     }
@@ -922,6 +1129,9 @@ impl TextureCache {
         for ((p, usage, clamp), _) in &drop {
             (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
         }
+        if !drop.is_empty() {
+            self.prune_residency();
+        }
         self.generation += u64::from(!drop.is_empty());
         (drop.len(), drop.iter().map(|(_, b)| b).sum())
     }
@@ -936,6 +1146,10 @@ impl TextureCache {
             let Some(mut image) = w.image.take() else { continue };
             filtering::publish(&mut image);
             if images.insert(w.handle.id(), image).is_ok() {
+                // A texture the main thread loaded meanwhile keeps its own entry and record.
+                if let Some(r) = w.residency.as_ref().filter(|_| !self.map.contains_key(key)) {
+                    self.residency.insert(key.clone(), r.clone());
+                }
                 self.map.entry(key.clone()).or_insert_with(|| Some((w.handle.clone(), w.format, w.lacks_alpha)));
                 n += 1;
             }
@@ -1227,7 +1441,11 @@ impl TextureCache {
                     w.stored_at = Some(0.0);
                 }
                 let h = (w.handle.clone(), w.format, w.lacks_alpha);
+                let residency = w.residency.clone();
                 drop(entries);
+                if let Some(r) = residency {
+                    self.residency.insert((path.clone(), usage), r);
+                }
                 self.map.insert((path, usage), Some(h.clone()));
                 self.generation += 1;
                 return Some(h);
@@ -1248,19 +1466,15 @@ impl TextureCache {
             }
         }
         let bc = formats.is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
-        let read_span = bevy::log::info_span!("texture::read").entered();
         // The file behind the key: a cube map's key is its path with [`CUBE_KEY`] added.
         let (file, cube) = split_cube(&path);
-        let read = self.ahead.remove(file).map(|(bytes, _)| bytes).or_else(|| data.read(file));
-        drop(read_span);
-        let decode_span = bevy::log::info_span!("texture::decode").entered();
-        let result = match read {
-            None => Err("not in any archive".to_string()),
-            Some(bytes) => decode(&bytes, cube, usage, bc),
-        };
-        drop(decode_span);
+        let ahead = self.ahead.remove(file).map(|(bytes, _)| bytes);
+        let result = load_file(data, file, cube, usage, bc, ahead, mip_skip());
         let handle = match result {
-            Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source }) => {
+            Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source, residency, .. }) => {
+                if let Some(r) = residency {
+                    self.residency.insert((path.clone(), usage), r);
+                }
                 image.texture_descriptor.label = Some(folder_label(file));
                 crate::authored::srgb_warning(&self.workers.authored, file, usage, srgb_code);
                 let size = image.texture_descriptor.size;
@@ -3088,5 +3302,193 @@ mod mip_skip_tests {
         assert_eq!(img.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
         let texels: usize = (1..levels.len()).map(|m| ((256usize >> m).max(1)).pow(2)).sum();
         assert_eq!(img.data.as_ref().map(Vec::len), Some(texels * 4));
+    }
+}
+
+/// Reading only the levels the Texture size setting keeps ([`read_kept_levels`],
+/// [`load_file`]) gives the image the whole file gives, and falls back to the whole read when
+/// it cannot be used.
+#[cfg(test)]
+mod kept_level_tests {
+    use super::bc5_tests::dds;
+    use super::*;
+
+    /// A folder of loose texture files made here, mounted as the only source.
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("nvf-kept-levels-{name}-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(dir.join("textures")).unwrap();
+            Folder(dir)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) {
+            std::fs::write(self.0.join("textures").join(name), bytes).unwrap();
+        }
+
+        fn data(&self) -> GameData {
+            GameData::new(Arc::new(fnv_vfs::Vfs::open(&self.0, &[]).unwrap()), Arc::new(fnv_nif::Schema::default()))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `n` bytes that differ from level to level and block to block, so a level read from the
+    /// wrong place shows.
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 131 + i / 251) as u8).collect()
+    }
+
+    /// A legacy block-compressed file of `w` x `h` with a full chain.
+    fn blocks(tag: &[u8; 4], w: u32, h: u32, block: usize) -> Vec<u8> {
+        let count = 32 - w.max(h).leading_zeros();
+        let total: usize = (0..count).map(|m| ((w >> m).max(1).div_ceil(4) * (h >> m).max(1).div_ceil(4)) as usize * block).sum();
+        dds(tag, w, h, count, &pattern(total))
+    }
+
+    /// An A8R8G8B8 file of `side` x `side` with a full chain.
+    fn argb(side: u32) -> Vec<u8> {
+        let count = 32 - side.leading_zeros();
+        let total: usize = (0..count).map(|m| ((side >> m).max(1) as usize).pow(2) * 4).sum();
+        let mut out = dds(&[0; 4], side, side, count, &pattern(total));
+        for (at, v) in [(80, 0x41u32), (88, 32), (92, 0x00FF_0000), (96, 0xFF00), (100, 0xFF), (104, 0xFF00_0000)] {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// A DX10 BC7 file of `side` x `side` with a full chain (pixel data at 148).
+    fn bc7(side: u32) -> Vec<u8> {
+        let count = 32 - side.leading_zeros();
+        let total: usize = (0..count).map(|m| ((side >> m).max(1).div_ceil(4) as usize).pow(2) * 16).sum();
+        let mut out = dds(b"DX10", side, side, count, &[]);
+        for v in [98u32, 3, 0, 1, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend(pattern(total));
+        out
+    }
+
+    /// The same image, size, format, levels and classification.
+    fn same(part: &DecodedTexture, whole: &DecodedTexture, what: &str) {
+        let (p, w) = (&part.image, &whole.image);
+        assert_eq!(p.texture_descriptor.size, w.texture_descriptor.size, "{what}");
+        assert_eq!(p.texture_descriptor.format, w.texture_descriptor.format, "{what}");
+        assert_eq!(p.texture_descriptor.mip_level_count, w.texture_descriptor.mip_level_count, "{what}");
+        assert!(p.data == w.data, "{what}: the image bytes differ");
+        assert_eq!(
+            (part.lacks_alpha, part.srgb_code, part.source, part.file_levels, part.top_level),
+            (whole.lacks_alpha, whole.srgb_code, whole.source, whole.file_levels, whole.top_level),
+            "{what}"
+        );
+    }
+
+    /// Half and Quarter read in part give the whole file's image for BC1, BC3, BC5, BC7 and
+    /// A8R8G8B8, in every role they load in, with and without BC support; a thin normal map
+    /// whose alpha is measured on a level above those kept reads that level too.
+    #[test]
+    fn levels_read_in_part_give_the_whole_files_image() {
+        let dir = Folder::new("same");
+        let files: [(&str, Vec<u8>, &[TextureUsage]); 6] = [
+            ("dxt1.dds", blocks(b"DXT1", 256, 256, 8), &[TextureUsage::Color, TextureUsage::Linear]),
+            ("dxt5.dds", blocks(b"DXT5", 256, 128, 16), &[TextureUsage::Color, TextureUsage::Normal]),
+            ("thin_n.dds", blocks(b"DXT5", 1024, 8, 16), &[TextureUsage::Normal]),
+            ("ati2_n.dds", blocks(b"ATI2", 256, 256, 16), &[TextureUsage::Normal, TextureUsage::NormalTwoChannel, TextureUsage::Linear]),
+            ("argb.dds", argb(128), &[TextureUsage::Color, TextureUsage::Linear]),
+            ("bc7.dds", bc7(256), &[TextureUsage::Color]),
+        ];
+        for (name, bytes, _) in &files {
+            dir.write(name, bytes);
+        }
+        let data = dir.data();
+        for (name, bytes, usages) in &files {
+            let path = format!("textures\\{name}");
+            for &usage in *usages {
+                for bc in [true, false] {
+                    if *name == "bc7.dds" && !bc {
+                        continue;
+                    }
+                    for skip in [1u8, 2] {
+                        let what = format!("{name} {usage:?} bc {bc} skip {skip}");
+                        let whole = dds_image_unguarded(bytes, usage, bc, false, skip).unwrap();
+                        assert!(whole.top_level > 0, "{what}: the setting leaves a level out");
+                        let part = read_kept_levels(&data, &path, usage, bc, skip).unwrap_or_else(|| panic!("{what}: read whole"));
+                        same(&part, &whole, &what);
+                        let loaded = load_file(&data, &path, false, usage, bc, None, skip).unwrap();
+                        same(&loaded, &whole, &what);
+                        let residency = Residency {
+                            path: path.clone(),
+                            source: Some(fnv_vfs::SourceKind::Loose),
+                            file_levels: whole.file_levels,
+                            top_level: whole.top_level,
+                            floor: u32::from(skip),
+                        };
+                        assert_eq!(loaded.residency, Some(residency), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A file the read in part cannot use is read whole, and gives what the whole read gives:
+    /// a chain cut short, a header that is not a DDS header, a file shorter than the headers
+    /// fetched, and a texture too small to leave a level out; at Full nothing is read in part.
+    #[test]
+    fn a_read_in_part_that_cannot_be_used_falls_back_to_the_whole_read() {
+        let dir = Folder::new("fallback");
+        let good = blocks(b"DXT1", 256, 256, 8);
+        let cut = good[..good.len() - 100].to_vec();
+        let mut magic = good.clone();
+        magic[..4].copy_from_slice(b"XDS ");
+        let tiny = blocks(b"DXT1", 2, 2, 8);
+        assert!(tiny.len() < fnv_dds::HEADER_FETCH_LEN);
+        let small = blocks(b"DXT1", 32, 32, 8);
+        let files = [("good.dds", &good), ("cut.dds", &cut), ("magic.dds", &magic), ("tiny.dds", &tiny), ("small.dds", &small)];
+        for (name, bytes) in files {
+            dir.write(name, bytes);
+        }
+        let data = dir.data();
+        for (name, bytes) in files {
+            let path = format!("textures\\{name}");
+            let whole = dds_image_unguarded(bytes, TextureUsage::Color, true, false, 1);
+            if name != "good.dds" {
+                assert!(read_kept_levels(&data, &path, TextureUsage::Color, true, 1).is_none(), "{name}");
+            }
+            match (load_file(&data, &path, false, TextureUsage::Color, true, None, 1), whole) {
+                (Ok(loaded), Ok(whole)) => same(&loaded, &whole, name),
+                (Err(loaded), Err(whole)) => assert_eq!(loaded, whole, "{name}"),
+                (loaded, whole) => panic!("{name}: {:?} where the whole read gives {:?}", loaded.err(), whole.err()),
+            }
+        }
+        // Full: the whole file, with the file's own top level recorded.
+        let full = load_file(&data, "textures\\good.dds", false, TextureUsage::Color, true, None, 0).unwrap();
+        same(&full, &dds_image_unguarded(&good, TextureUsage::Color, true, false, 0).unwrap(), "full");
+        assert_eq!(full.residency.map(|r| (r.top_level, r.floor, r.file_levels)), Some((0, 0, 9)));
+        // A missing file is reported as before.
+        assert_eq!(load_file(&data, "textures\\none.dds", false, TextureUsage::Color, true, None, 1).err().as_deref(), Some("not in any archive"));
+    }
+
+    /// The cache records each flat texture's residency, read in part or whole, and none for a
+    /// cube map.
+    #[test]
+    fn the_cache_records_each_textures_residency() {
+        let dir = Folder::new("cache");
+        dir.write("wall.dds", &blocks(b"DXT1", 256, 256, 8));
+        let data = dir.data();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::<Image>::default();
+        assert!(cache.get("wall.dds", true, &data, &mut images, None).is_some());
+        let r = cache.residency("textures\\wall.dds", TextureUsage::Color).expect("recorded").clone();
+        assert_eq!((r.path.as_str(), r.source, r.file_levels), ("textures\\wall.dds", Some(fnv_vfs::SourceKind::Loose), 9));
+        // The run's setting (Full unless something set it).
+        let skip = mip_skip();
+        assert_eq!((r.top_level, r.floor), (skip_levels(256, 256, 9, skip) as u32, u32::from(skip)));
+        assert!(cache.residency("textures\\wall.dds", TextureUsage::Linear).is_none(), "not loaded in that role");
     }
 }

@@ -126,6 +126,18 @@ impl GameData {
         }
     }
 
+    /// [`Vfs::read_range`] for a reader that falls back to [`GameData::read`]: `None` when no
+    /// source has the file, and also when the test aid [`broken_files`] names it, so the whole
+    /// read garbles, drops or panics on it as the aid says rather than a part read going round
+    /// it. An error is given back, not logged.
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Option<std::io::Result<(Vec<u8>, fnv_vfs::SourceKind)>> {
+        let lower = path.to_ascii_lowercase();
+        if broken_files().iter().any(|(_, part)| lower.contains(part.as_str())) {
+            return None;
+        }
+        self.vfs.read_range(path, offset, len)
+    }
+
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         let broken = broken_files().iter().find(|(_, part)| path.to_ascii_lowercase().contains(part.as_str()));
         if let Some((Broken::Missing, _)) = broken {
