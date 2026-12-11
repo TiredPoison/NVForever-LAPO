@@ -1157,7 +1157,7 @@ fn path_of_key(key: &str) -> &str {
     key.split_once('|').map_or(key, |(path, _)| path)
 }
 
-/// [design] Geometry shared between the variants of one file (performance roadmap item 16).
+/// [design] Geometry shared between the variants of one file.
 ///
 /// A file is cached once per variant: plain, with CPU meshes, first person, each list of
 /// alternate textures, for attachments, per external idle. Each variant used to make every

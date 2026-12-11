@@ -681,12 +681,16 @@ pub fn session_now(fsr_supported: bool, sgsr2_supported: bool, metalfx: Option<U
 
 /// Keeps [`UpscalerStatus`] with the request (`Graphics::upscaler`) and the session's facts,
 /// before `graphics::apply` puts the effective choice on the camera. Made on the first frame
-/// (after the INI is applied at `PostStartup`).
+/// (after the INI is applied at `PostStartup`). The request is the row's, lowered in force by
+/// the Android thermal policy and then by the adaptive quality governor
+/// (`quality_governor::Overrides::upscale`), the lower of the two winning; neither changes the
+/// row.
 #[allow(clippy::too_many_arguments)]
-pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>) {
+pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>, governed: Option<Res<crate::quality_governor::QualityOverrides>>) {
     let pipeline = fsr.as_deref().is_some_and(|s| s.0);
     let session = session_now(pipeline && port.as_deref().is_none_or(|p| p.0), sgsr2.is_some_and(|s| s.0), crate::fsr::metalfx_unavailable(pipeline, metalfx.as_deref()));
     let requested = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, fsr.as_deref().is_some_and(|s| s.0)));
+    let requested = governed.as_deref().map_or(requested, |g| g.0.upscale(requested));
     match status {
         None => {
             let mut made = UpscalerStatus::new(session);

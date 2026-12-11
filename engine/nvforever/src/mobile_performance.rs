@@ -9,7 +9,7 @@ use nvf_play::settings::{self, ChoiceList, Setting, Settings, choice_part};
 
 pub(crate) const PRESET_KEY: &str = "mobile-performance";
 #[path = "mobile_performance_policy.rs"]
-mod policy;
+pub(crate) mod policy;
 use policy::{Level, Policy, Sample};
 
 pub(crate) const RESOLUTION_KEY: &str = "mobile-resolution";
