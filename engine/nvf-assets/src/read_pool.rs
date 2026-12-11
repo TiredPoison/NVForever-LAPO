@@ -138,6 +138,68 @@ pub fn take_stats() -> ReadPoolStats {
     }
 }
 
+// How long a model takes from being asked for to being prepared [design: measurement only]:
+// the wait above plus the read and the preparation, which is what a cell waiting for its
+// models feels. The main thread takes the result in on its next frame, which is not counted.
+
+/// The upper bounds of the buckets a model's time is counted in, in milliseconds, with one
+/// more bucket after the last for anything longer [design: one frame at 60 Hz, then steps up
+/// to the 1.5 s a cell waits for its read-ahead and beyond].
+pub const READY_BOUNDS_MS: [f32; 7] = [16.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0];
+
+/// Models counted per bucket of [`READY_BOUNDS_MS`] since the last [`take_ready`].
+static READY_BUCKETS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Their times added up, in nanoseconds.
+static READY_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// The longest of their times, in nanoseconds.
+static READY_NS_WORST: AtomicU64 = AtomicU64::new(0);
+
+/// The bucket of [`READY_BOUNDS_MS`] a time of `ms` belongs to: the first whose bound is not
+/// below it, or the one past the last.
+fn ready_bucket(ms: f32) -> usize {
+    READY_BOUNDS_MS.iter().position(|&bound| ms <= bound).unwrap_or(READY_BOUNDS_MS.len())
+}
+
+/// Counts one model that was asked for at `asked` and is prepared now. Called on the worker
+/// thread as it finishes: three atomic adds.
+pub fn record_ready(asked: Instant) {
+    let ns = asked.elapsed().as_nanos() as u64;
+    READY_BUCKETS[ready_bucket(ns as f32 / 1_000_000.0)].fetch_add(1, Ordering::Relaxed);
+    READY_NS_TOTAL.fetch_add(ns, Ordering::Relaxed);
+    READY_NS_WORST.fetch_max(ns, Ordering::Relaxed);
+}
+
+/// One window of model times, from one [`take_ready`] to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReadyStats {
+    /// Models per bucket of [`READY_BOUNDS_MS`], the last being those above every bound.
+    pub buckets: [u64; 8],
+    /// The mean time from asked to prepared, in milliseconds (0 with no model).
+    pub ms_mean: f32,
+    /// The longest such time, in milliseconds.
+    pub ms_worst: f32,
+}
+
+impl ReadyStats {
+    fn new(buckets: [u64; 8], total_ns: u64, worst_ns: u64) -> Self {
+        let count: u64 = buckets.iter().sum();
+        let mean = if count == 0 { 0.0 } else { total_ns as f64 / count as f64 / 1_000_000.0 };
+        Self { buckets, ms_mean: mean as f32, ms_worst: worst_ns as f32 / 1_000_000.0 }
+    }
+
+    /// The figures as the exit summary writes them, the buckets in the order of
+    /// [`READY_BOUNDS_MS`] with the overflow last.
+    pub fn summary(&self) -> String {
+        let buckets: Vec<String> = self.buckets.iter().map(u64::to_string).collect();
+        format!("model ready ms mean {:.1} max {:.1}, buckets {}", self.ms_mean, self.ms_worst, buckets.join("/"))
+    }
+}
+
+/// Reads the window's model times and opens a new one [design: measurement only].
+pub fn take_ready() -> ReadyStats {
+    let buckets = std::array::from_fn(|i| READY_BUCKETS[i].swap(0, Ordering::Relaxed));
+    ReadyStats::new(buckets, READY_NS_TOTAL.swap(0, Ordering::Relaxed), READY_NS_WORST.swap(0, Ordering::Relaxed))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +242,23 @@ mod tests {
         assert!(stats.wait_ms_worst >= stats.wait_ms_mean, "{stats:?}");
         let again = take_stats();
         assert_eq!((again.started, again.queued_peak, again.wait_ms_worst), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn a_time_goes_in_the_first_bucket_whose_bound_is_not_below_it() {
+        assert_eq!(ready_bucket(0.0), 0);
+        assert_eq!(ready_bucket(16.0), 0);
+        assert_eq!(ready_bucket(16.1), 1);
+        assert_eq!(ready_bucket(2000.0), 6);
+        assert_eq!(ready_bucket(5000.0), 7);
+    }
+
+    #[test]
+    fn the_ready_summary_gives_mean_worst_and_buckets_and_zeros_when_empty() {
+        let none = ReadyStats::new([0; 8], 0, 0);
+        assert_eq!(none.summary(), "model ready ms mean 0.0 max 0.0, buckets 0/0/0/0/0/0/0/0");
+        let some = ReadyStats::new([1, 0, 1, 0, 0, 0, 0, 1], 3_090_000_000, 3_000_000_000);
+        assert_eq!(some.summary(), "model ready ms mean 1030.0 max 3000.0, buckets 1/0/1/0/0/0/0/1");
     }
 
     #[test]

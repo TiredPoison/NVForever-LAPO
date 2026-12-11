@@ -1676,8 +1676,10 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
+        let asked = std::time::Instant::now();
         let task = crate::read_pool::spawn_measured(async move {
             let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
+            crate::read_pool::record_ready(asked);
             (m, sink.out)
         });
         self.cache.fetching.insert(key, task);

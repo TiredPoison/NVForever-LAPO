@@ -1702,8 +1702,10 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
     // (the cell listings, read-ahead and model reads: `read_pool::spawn_measured`).
     let pool = nvf_assets::read_pool::take_stats();
     info!(
-        "read pool: {} streaming reads began, waited {:.1} ms on average and {:.1} ms at worst; at most {} queued, {} now",
-        pool.started, pool.wait_ms_mean, pool.wait_ms_worst, pool.queued_peak, pool.queued_now
+        "read pool: {} streaming reads began, waited {:.1} ms on average and {:.1} ms at worst; at most {} queued, {} now; {}",
+        pool.started, pool.wait_ms_mean, pool.wait_ms_worst, pool.queued_peak, pool.queued_now,
+        // From a model being asked for to its being prepared, wait included.
+        nvf_assets::read_pool::take_ready().summary()
     );
     info!("{}", nvf_assets::tangents::summary());
     // Shapes that asked to be blended and are drawn opaque (#3230).
