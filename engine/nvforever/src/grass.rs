@@ -588,9 +588,9 @@ pub struct GrassCtx<'w> {
     cache: ResMut<'w, GrassCache>,
     materials: ResMut<'w, Assets<GrassMaterial>>,
     instanced_materials: ResMut<'w, Assets<GrassInstancedMaterial>>,
-    /// Makes the instanced shapes' buffers: `Assets<ShaderBuffer>` is the water's in the
-    /// systems that take both (world.rs `stream`).
-    server: Res<'w, AssetServer>,
+    /// Takes the instanced shapes' new buffers: `Assets<ShaderBuffer>` is the water's in
+    /// the systems that take both (world.rs `stream`).
+    buffers: ResMut<'w, GrassBuffers>,
     path: Res<'w, GrassPath>,
     burn: Res<'w, GrassBurn>,
     fires: Option<ResMut<'w, GrassFires>>,
@@ -607,6 +607,7 @@ impl Plugin for GrassPlugin {
             .init_resource::<GrassCache>()
             .init_resource::<GrassBurn>()
             .init_resource::<GrassPath>()
+            .init_resource::<GrassBuffers>()
             .add_systems(Startup, choose_path)
             .add_systems(Update, (wind.after(crate::sky::update_sky), cull.after(crate::world::stream)))
             // Before the fades are applied, so the new meshes get their cell's range.
@@ -685,6 +686,32 @@ fn wind(
     }
 }
 
+/// The storage buffers of instanced shapes made this frame, on their way into
+/// `Assets<ShaderBuffer>`. [design] Their handles are reserved at once and the buffers
+/// put in by [`upload_instances`] in the same frame, so the material made with them
+/// never reaches the renderer before they do: a material whose buffer is missing is
+/// given Bevy's one-byte placeholder, which a storage binding refuses (a validation
+/// error for each such frame).
+#[derive(Resource)]
+pub struct GrassBuffers {
+    handles: bevy::asset::AssetHandleProvider,
+    pending: Vec<(Handle<ShaderBuffer>, ShaderBuffer)>,
+}
+
+impl FromWorld for GrassBuffers {
+    fn from_world(world: &mut World) -> Self {
+        GrassBuffers { handles: world.resource::<Assets<ShaderBuffer>>().get_handle_provider(), pending: Vec::new() }
+    }
+}
+
+impl GrassBuffers {
+    fn add(&mut self, buffer: ShaderBuffer) -> Handle<ShaderBuffer> {
+        let handle = self.handles.reserve_handle().typed::<ShaderBuffer>();
+        self.pending.push((handle.clone(), buffer));
+        handle
+    }
+}
+
 /// Copy the instance records that changed this frame to their buffers. [design] The
 /// material's bind group needs no touch: a `ShaderBuffer` whose GPU buffer is made anew
 /// (it grew) is listed in bevy_render's `RenderChangedShaderBuffers`, and the material
@@ -692,12 +719,18 @@ fn wind(
 /// storage.rs `prepare_asset`, material_bind_groups.rs
 /// `invalidate_bind_group_for_changed_shader_buffers_if_needed`); one of the same size is
 /// written in place.
-fn upload_instances(mut cache: ResMut<GrassCache>, mut buffers: ResMut<Assets<ShaderBuffer>>) {
+fn upload_instances(mut cache: ResMut<GrassCache>, mut new: ResMut<GrassBuffers>, mut buffers: ResMut<Assets<ShaderBuffer>>) {
+    // The buffers of the shapes built this frame, before anything reads them.
+    for (handle, buffer) in new.pending.drain(..) {
+        if let Err(e) = buffers.insert(handle.id(), buffer) {
+            warn!("grass: a shape's buffer was not kept: {e}");
+        }
+    }
     if !cache.instanced.values().any(|g| g.pool.dirty) {
         return;
     }
     for gpu in cache.instanced.values_mut().filter(|g| g.pool.dirty) {
-        // Until the asset server has put the buffer in (its first frames) it stays dirty.
+        // A buffer not in yet (none should be: they go in above) stays dirty.
         if let Some(mut b) = buffers.get_mut(&gpu.instances) {
             *b = records_buffer(&gpu.pool.records, INSTANCES_LABEL);
             gpu.pool.dirty = false;
@@ -754,11 +787,11 @@ fn cull(
     }
 }
 
-/// Where a model's shapes go: the materials and, on the instanced path, the asset server
+/// Where a model's shapes go: the materials and, on the instanced path, the taker of new buffers
 /// that makes their buffers ([`load_model`]).
 struct ShapeSink<'a> {
     merged: &'a mut Assets<GrassMaterial>,
-    instanced: Option<(&'a mut Assets<GrassInstancedMaterial>, &'a AssetServer)>,
+    instanced: Option<(&'a mut Assets<GrassInstancedMaterial>, &'a mut GrassBuffers)>,
     params: GrassParams,
     burn: &'a Handle<Image>,
 }
@@ -794,7 +827,7 @@ impl GrassCtx<'_> {
         let name = g.edid.clone().unwrap_or_else(|| format!("{:08X}", g.form_id));
         let mut sink = ShapeSink {
             merged: &mut self.materials,
-            instanced: self.path.instanced.then_some((&mut *self.instanced_materials, &*self.server)),
+            instanced: self.path.instanced.then_some((&mut *self.instanced_materials, &mut *self.buffers)),
             params,
             burn: &self.burn.0,
         };
@@ -1337,9 +1370,9 @@ fn load_model(path: &str, models: &mut ModelCtx, sink: &mut ShapeSink) -> Result
         let base = grass_base(image, cutoff);
         // [design] A shape too large for the bucket meshes' attribute keeps the merged path.
         let draw = match sink.instanced.as_mut().filter(|_| n <= MAX_INSTANCED_VERTICES) {
-            Some((materials, server)) => {
-                let proto = server.add(records_buffer(&proto_records(&positions, &uvs, &colors), PROTO_LABEL));
-                let instances = server.add(records_buffer(&[[0.0; RECORD_FLOATS]; MIN_RECORDS], INSTANCES_LABEL));
+            Some((materials, buffers)) => {
+                let proto = buffers.add(records_buffer(&proto_records(&positions, &uvs, &colors), PROTO_LABEL));
+                let instances = buffers.add(records_buffer(&[[0.0; RECORD_FLOATS]; MIN_RECORDS], INSTANCES_LABEL));
                 let material = materials.add(GrassInstancedMaterial {
                     base,
                     extension: GrassInstanced { params: shape_params, burn: sink.burn.clone(), proto, instances: instances.clone() },
