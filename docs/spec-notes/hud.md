@@ -1031,6 +1031,17 @@ with the pistol drawn and three quick shots. Names from `hudtemplates.xml` and
   original's crosshair does not spread** with the 9mm pistol [observed]. NVForever's
   spreading crosshair is the owner's design, on by default, with the original's look
   when "Dynamic crosshair" is off (reticle.md §6).
+- **The crosshair copy's `alpha`** is not in the template (vanilla's
+  `template_reticle_center` and the HUD mods' copies of it leave it out) and was not
+  among the traits read in the captures above. A mod crosshair's script (a main-loop
+  handler in a plugin) reads `HUDMainMenu\ReticleCenter\reticle_center\alpha` every
+  frame, copies the number to its own tiles' alpha and sets the copy's `visible` 0
+  [documented: that script's source text in the plugin]. So the original must give a
+  usable number there, or that crosshair would never show [hypothesis: 255 while the
+  crosshair shows; whether the original fades it, with the HUD opacity or otherwise, is
+  not captured]. NVForever gives the copy an `alpha` of 255 when it is built and the
+  template has none [design]; before that the read gave -999 and, with such a mod, no
+  crosshair was drawn at all.
 
 
 ### 14.5 The compass's scale and centre (2026-10-29)
