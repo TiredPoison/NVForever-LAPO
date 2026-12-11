@@ -4,6 +4,7 @@
 
 mod filtering;
 pub mod levels;
+pub mod view_swap;
 
 use crate::data::GameData;
 use bevy::asset::RenderAssetUsages;
@@ -89,9 +90,9 @@ impl From<Image> for DecodedTexture {
     }
 }
 
-/// A cached flat texture's residency record: what a later change of its resolution in place
-/// needs to know of its file, kept beside the cache's entry ([`TextureCache::residency`]).
-/// Only filled in; nothing acts on it yet [design].
+/// A cached flat texture's residency record: what a change of its resolution in place
+/// ([`TextureCache::reload_at`]) needs to know of its file, kept beside the cache's entry
+/// ([`TextureCache::residency`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Residency {
     /// The VFS path of the file read (the cache key's path, resolved: [`resolved_path`]).
@@ -132,6 +133,13 @@ pub struct TextureCache {
     /// The residency record of each flat texture held, by the same key as `map` and
     /// `clamped` ([`Self::residency`]); dropped with the last of its entries.
     residency: HashMap<(String, TextureUsage), Residency>,
+    /// Reloads at another level asked for and not applied yet ([`Self::reload_at`]).
+    reloads: Vec<PendingReload>,
+    /// Reloads applied or given up, for whoever asked ([`Self::take_reloaded`]).
+    reloaded: Vec<TextureReloaded>,
+    /// The render world's follower of reloaded images ([`view_swap`]), told of each image
+    /// as its reload is asked for.
+    pub(crate) view_swaps: view_swap::TextureViewSwaps,
 }
 
 impl TextureCache {
@@ -499,6 +507,45 @@ fn skip_levels(width: u32, height: u32, levels: u32, requested: u8) -> usize {
     skip as usize
 }
 
+/// Which of a flat texture's largest levels a load leaves out: the Texture size setting's
+/// request, which [`skip_levels`] turns into a count per texture, or an exact count, for a
+/// texture changed in place to another level ([`TextureCache::reload_at`]). Only the cache's
+/// loads say `Exact`; the setting's rules are unchanged by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LevelsOut {
+    /// The setting's request (0 Full, 1 Half, 2 Quarter).
+    Setting(u8),
+    /// Exactly this many of the file's largest levels (the caller checked that the levels
+    /// left are enough: [`TextureCache::reload_at`]).
+    Exact(u32),
+}
+
+impl LevelsOut {
+    /// The count for a texture of `width` × `height` with `levels` levels.
+    fn count(self, width: u32, height: u32, levels: u32) -> usize {
+        match self {
+            LevelsOut::Setting(requested) => skip_levels(width, height, levels, requested),
+            LevelsOut::Exact(n) => n as usize,
+        }
+    }
+
+    /// Whether any level may be left out, so that reading only the levels kept can pay.
+    fn any(self) -> bool {
+        match self {
+            LevelsOut::Setting(requested) => requested > 0,
+            LevelsOut::Exact(n) => n > 0,
+        }
+    }
+}
+
+/// Time spent reading a texture's file and decoding it, added up by a load
+/// ([`load_levels`]), for a caller that reports it ([`TextureCache::finish_reloads`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ReadTimes {
+    read: std::time::Duration,
+    decode: std::time::Duration,
+}
+
 fn dds_texture(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool) -> Result<DecodedTexture, String> {
     // Every level of the file: what calls this lays out by the file's own size (interface
     // pictures, fonts) or builds its own picture from it. Only the cache's textures leave
@@ -548,17 +595,23 @@ fn alpha_unpainted(t: &DdsLevels) -> Result<bool, String> {
 }
 
 fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool, skip: u8) -> Result<DecodedTexture, String> {
+    dds_image_levels(bytes, usage, bc_supported, top_only, LevelsOut::Setting(skip))
+}
+
+/// [`dds_image_unguarded`] with the levels left out given as [`LevelsOut`].
+fn dds_image_levels(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool, out: LevelsOut) -> Result<DecodedTexture, String> {
     let bytes = fnv_dds::normalize_dds(bytes).map_err(|e| e.to_string())?;
     let dds = Dds::parse(&bytes).map_err(|e| e.to_string())?;
-    decode_levels(&dds.tail(0), usage, bc_supported, top_only, skip)
+    decode_levels(&dds.tail(0), usage, bc_supported, top_only, out)
 }
 
 /// The image of a flat texture's levels in role `usage`: `t` holds the file's levels from
 /// `t.first` down, all of them for a whole read ([`Dds::tail`] of 0) and the ones the Texture
 /// size setting keeps for a read in part ([`read_kept_levels`]); the same levels give the
-/// same image either way. `skip` levels are left out as [`skip_levels`] decides; a level the
-/// image needs that `t` does not hold is an error (the read in part then reads whole).
-fn decode_levels(t: &DdsLevels, usage: TextureUsage, bc_supported: bool, top_only: bool, skip: u8) -> Result<DecodedTexture, String> {
+/// same image either way. The levels `out` says are left out (the setting's as [`skip_levels`]
+/// decides, or an exact count); a level the image needs that `t` does not hold is an error
+/// (the read in part then reads whole), and so is an exact count that leaves no level.
+fn decode_levels(t: &DdsLevels, usage: TextureUsage, bc_supported: bool, top_only: bool, out: LevelsOut) -> Result<DecodedTexture, String> {
     let srgb = usage == TextureUsage::Color;
     let file_levels = t.file_levels();
     let first = t.first as usize;
@@ -576,7 +629,10 @@ fn decode_levels(t: &DdsLevels, usage: TextureUsage, bc_supported: bool, top_onl
     }
     // A sheet of the largest level only never drops levels (#1439): the text layout needs
     // the file's own top level.
-    let skip = if top_only { 0 } else { skip_levels(t.header.width, t.header.height, file_levels, skip) };
+    let skip = if top_only { 0 } else { out.count(t.header.width, t.header.height, file_levels) };
+    if skip > 0 && skip >= file_levels as usize {
+        return Err(format!("{skip} levels left out of a file of {file_levels}"));
+    }
     if skip < first {
         return Err(format!("levels from {skip} are needed and only those from {first} were read"));
     }
@@ -777,14 +833,14 @@ fn cube_key(path: String, cube: bool) -> String {
 }
 
 /// The file's image for a cache key: a cube map ([`dds_cube_image`]) for a key that asks
-/// for one, else [`dds_texture`] for the usage with `skip` levels left out (the Texture size
-/// setting, [`mip_skip`]).
-fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, skip: u8) -> Result<DecodedTexture, String> {
+/// for one, else [`dds_texture`] for the usage with the levels `out` says left out (the
+/// Texture size setting, [`mip_skip`], or a level asked for: [`TextureCache::reload_at`]).
+fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, out: LevelsOut) -> Result<DecodedTexture, String> {
     if cube {
         dds_cube_image(bytes, usage == TextureUsage::Color, bc_supported).map(DecodedTexture::from)
     } else {
         // The cache's flat textures are the ones the texture size setting shrinks (#3780).
-        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, skip))
+        crate::guard::guarded(|| dds_image_levels(bytes, usage, bc_supported, false, out))
     }
 }
 
@@ -796,23 +852,7 @@ fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, ski
 /// and decoded as before, so the image is the same either way. A flat texture's image comes
 /// with its residency record ([`Residency`]).
 fn load_file(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_supported: bool, ahead: Option<Vec<u8>>, skip: u8) -> Result<DecodedTexture, String> {
-    let kept = if ahead.is_none() && !cube && skip > 0 {
-        let _span = bevy::log::info_span!("texture::read_kept").entered();
-        read_kept_levels(data, file, usage, bc_supported, skip)
-    } else {
-        None
-    };
-    let mut decoded = match kept {
-        Some(decoded) => decoded,
-        None => {
-            let read_span = bevy::log::info_span!("texture::read").entered();
-            let read = ahead.or_else(|| data.read(file));
-            drop(read_span);
-            let _decode_span = bevy::log::info_span!("texture::decode").entered();
-            let bytes = read.ok_or_else(|| "not in any archive".to_string())?;
-            decode(&bytes, cube, usage, bc_supported, skip)?
-        }
-    };
+    let mut decoded = load_levels(data, file, cube, usage, bc_supported, ahead, LevelsOut::Setting(skip), &mut ReadTimes::default())?;
     if !cube {
         decoded.residency = Some(Residency {
             path: file.to_string(),
@@ -823,6 +863,44 @@ fn load_file(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_su
         });
     }
     Ok(decoded)
+}
+
+/// [`load_file`]'s image without the residency record, with the levels `out` says left out,
+/// adding the time spent reading and decoding to `times`. A read in part is tried when any
+/// level may be left out of a flat texture whose bytes were not read ahead.
+#[allow(clippy::too_many_arguments)]
+fn load_levels(
+    data: &GameData,
+    file: &str,
+    cube: bool,
+    usage: TextureUsage,
+    bc_supported: bool,
+    ahead: Option<Vec<u8>>,
+    out: LevelsOut,
+    times: &mut ReadTimes,
+) -> Result<DecodedTexture, String> {
+    let kept = if ahead.is_none() && !cube && out.any() {
+        let _span = bevy::log::info_span!("texture::read_kept").entered();
+        read_levels(data, file, usage, bc_supported, out, times)
+    } else {
+        None
+    };
+    match kept {
+        Some(decoded) => Ok(decoded),
+        None => {
+            let read_span = bevy::log::info_span!("texture::read").entered();
+            let read_from = std::time::Instant::now();
+            let read = ahead.or_else(|| data.read(file));
+            times.read += read_from.elapsed();
+            drop(read_span);
+            let _decode_span = bevy::log::info_span!("texture::decode").entered();
+            let bytes = read.ok_or_else(|| "not in any archive".to_string())?;
+            let decode_from = std::time::Instant::now();
+            let decoded = decode(&bytes, cube, usage, bc_supported, out);
+            times.decode += decode_from.elapsed();
+            decoded
+        }
+    }
 }
 
 /// Flat textures loaded by reading only the levels the Texture size setting keeps
@@ -857,7 +935,14 @@ pub fn ranged_summary() -> String {
 /// inflates it once]. Any failure of the read in part (a header not read here, a short file,
 /// a level that does not decode) also falls back, with one debug line, so no texture fails
 /// to load that the whole read loads; the whole read then reports a broken file as before.
+#[cfg(test)]
 fn read_kept_levels(data: &GameData, file: &str, usage: TextureUsage, bc_supported: bool, skip: u8) -> Option<DecodedTexture> {
+    read_levels(data, file, usage, bc_supported, LevelsOut::Setting(skip), &mut ReadTimes::default())
+}
+
+/// [`read_kept_levels`] with the levels left out given as [`LevelsOut`], adding the time
+/// spent in the two reads and in the decode to `times`.
+fn read_levels(data: &GameData, file: &str, usage: TextureUsage, bc_supported: bool, out: LevelsOut, times: &mut ReadTimes) -> Option<DecodedTexture> {
     if data.vfs.source_kind(file)? == fnv_vfs::SourceKind::Compressed {
         return None;
     }
@@ -866,7 +951,10 @@ fn read_kept_levels(data: &GameData, file: &str, usage: TextureUsage, bc_support
         debug!("texture size: {file} read whole ({why})");
         None
     };
-    let head = match data.read_range(file, 0, fnv_dds::HEADER_FETCH_LEN)? {
+    let read_from = std::time::Instant::now();
+    let head = data.read_range(file, 0, fnv_dds::HEADER_FETCH_LEN);
+    times.read += read_from.elapsed();
+    let head = match head? {
         Ok((head, _)) => head,
         Err(e) => return fall_back(format!("header: {e}")),
     };
@@ -878,7 +966,7 @@ fn read_kept_levels(data: &GameData, file: &str, usage: TextureUsage, bc_support
         return fall_back(format!("{} faces", layout.levels.len()));
     };
     let header = &layout.header;
-    let kept = skip_levels(header.width, header.height, header.levels(), skip) as u32;
+    let kept = out.count(header.width, header.height, header.levels()) as u32;
     // A normal map's alpha is measured on a small level, which may lie above the levels kept
     // when one side is short (`alpha_unpainted`): it is read too, and not uploaded.
     let first = match usage {
@@ -894,15 +982,22 @@ fn read_kept_levels(data: &GameData, file: &str, usage: TextureUsage, bc_support
     let Ok(len) = usize::try_from(last.end - from.start) else {
         return fall_back("levels too long".into());
     };
-    let body = match data.read_range(file, from.start, len)? {
+    let read_from = std::time::Instant::now();
+    let body = data.read_range(file, from.start, len);
+    times.read += read_from.elapsed();
+    let body = match body? {
         Ok((body, _)) => body,
         Err(e) => return fall_back(format!("levels: {e}")),
     };
-    let levels = match DdsLevels::from_parts(&head, first, &body) {
-        Ok(levels) => levels,
+    let decode_from = std::time::Instant::now();
+    let levels = DdsLevels::from_parts(&head, first, &body);
+    let decoded = levels.map(|levels| crate::guard::guarded(|| decode_levels(&levels, usage, bc_supported, false, out)));
+    times.decode += decode_from.elapsed();
+    let decoded = match decoded {
+        Ok(decoded) => decoded,
         Err(e) => return fall_back(e.to_string()),
     };
-    match crate::guard::guarded(|| decode_levels(&levels, usage, bc_supported, false, skip)) {
+    match decoded {
         Ok(decoded) => {
             RANGED_LOADS.fetch_add(1, Ordering::Relaxed);
             RANGED_UNREAD.fetch_add(from.start.saturating_sub(fnv_dds::HEADER_FETCH_LEN as u64), Ordering::Relaxed);
@@ -1496,6 +1591,229 @@ impl TextureCache {
         (if clamp { &mut self.clamped } else { &mut self.map }).insert((path, usage), handle.clone());
         self.generation += 1;
         handle
+    }
+}
+
+/// The fewest levels a texture reloaded at another level keeps ([`TextureCache::reload_at`]),
+/// as the Texture size setting keeps ([`MIP_SKIP_MIN_LEVELS`]).
+const RELOAD_MIN_LEVELS: u32 = MIP_SKIP_MIN_LEVELS;
+
+/// A reload asked for ([`TextureCache::reload_at`]): its cache key, image, level and the read
+/// running on the read pool.
+struct PendingReload {
+    key: (String, TextureUsage),
+    id: AssetId<Image>,
+    level: u32,
+    task: bevy::tasks::Task<(Result<DecodedTexture, String>, ReadTimes)>,
+}
+
+/// A reload applied or given up ([`TextureCache::take_reloaded`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextureReloaded {
+    /// The cache key's resolved path and role.
+    pub path: String,
+    pub usage: TextureUsage,
+    /// The image, the same handle before and after.
+    pub id: AssetId<Image>,
+    /// The file's level the image was asked to start at.
+    pub level: u32,
+    /// The image's GPU bytes before and after ([`image_bytes`](crate::release::image_bytes)),
+    /// or why the texture was left as it was.
+    pub result: Result<(u64, u64), String>,
+    /// Time spent reading the file's levels and decoding them, on the read pool.
+    pub read: std::time::Duration,
+    pub decode: std::time::Duration,
+}
+
+/// A texture that may be reloaded at another level ([`TextureCache::reload_candidates`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadCandidate {
+    pub path: String,
+    pub usage: TextureUsage,
+    pub id: AssetId<Image>,
+    /// Its GPU bytes now ([`image_bytes`](crate::release::image_bytes)).
+    pub bytes: u64,
+    /// Something besides the cache holds the image (a material).
+    pub in_use: bool,
+    /// The file's level it starts at now, and the levels it may be reloaded at.
+    pub top_level: u32,
+    pub levels: std::ops::RangeInclusive<u32>,
+}
+
+impl TextureCache {
+    /// The file levels the texture held at the cache key's resolved `path` in role `usage`
+    /// may be reloaded at ([`Self::reload_at`]), with its handle, or why it may not be: it must
+    /// be held with a residency record ([`Residency`]: flat textures the cache loaded from a
+    /// mounted file) and be a plain 2D image, and from the record's floor (the Texture size
+    /// setting's levels left out: a reload never goes above it) to where
+    /// [`RELOAD_MIN_LEVELS`] levels are left. A texture with a clamped copy is left out
+    /// [design: the copy is another image of the same file sharing the record; reloading one
+    /// would leave the record wrong for the other].
+    fn reload_range(&self, path: &str, usage: TextureUsage, images: &Assets<Image>) -> Result<(std::ops::RangeInclusive<u32>, &Handle<Image>), String> {
+        let key = (path.to_string(), usage);
+        let Some(Some((handle, _))) = self.map.get(&key) else { return Err("not held".into()) };
+        if self.clamped.get(&key).is_some_and(Option::is_some) {
+            return Err("it has a clamped copy".into());
+        }
+        let Some(r) = self.residency.get(&key) else { return Err("no residency record".into()) };
+        if r.source.is_none() {
+            return Err("its file is in no source".into());
+        }
+        let Some(image) = images.get(handle.id()) else { return Err("its image is not in the image store".into()) };
+        let d = &image.texture_descriptor;
+        if d.dimension != TextureDimension::D2 || d.size.depth_or_array_layers != 1 || image.texture_view_descriptor.is_some() {
+            return Err("not a plain 2D image".into());
+        }
+        let highest = r.file_levels.saturating_sub(RELOAD_MIN_LEVELS);
+        if r.floor > highest {
+            return Err(format!("{} levels in the file leave no level to change to", r.file_levels));
+        }
+        Ok((r.floor..=highest, handle))
+    }
+
+    /// The textures that may be reloaded at a level other than their own now, for a caller
+    /// that picks some (nvforever's texture swap test aid).
+    pub fn reload_candidates(&self, images: &Assets<Image>) -> Vec<ReloadCandidate> {
+        self.map
+            .iter()
+            .filter_map(|((path, usage), entry)| {
+                let (handle, _) = entry.as_ref()?;
+                let (levels, _) = self.reload_range(path, *usage, images).ok()?;
+                let top_level = self.residency.get(&(path.clone(), *usage))?.top_level;
+                // No other level to go to.
+                if levels.start() == levels.end() && levels.contains(&top_level) {
+                    return None;
+                }
+                Some(ReloadCandidate {
+                    path: path.clone(),
+                    usage: *usage,
+                    id: handle.id(),
+                    bytes: images.get(handle.id()).map_or(0, crate::release::image_bytes),
+                    in_use: crate::release::held_beyond(handle, 1),
+                    top_level,
+                    levels,
+                })
+            })
+            .collect()
+    }
+
+    /// Reload the texture held at the cache key's resolved `path` in role `usage` with its
+    /// largest level being the file's level `level` (one more or one fewer than now makes it
+    /// a quarter or four times the size), in place: the same handle, so every material that
+    /// holds it keeps it. The file's levels are read and decoded on the read pool (the far
+    /// class: [`crate::read_pool::spawn_at`]); [`Self::finish_reloads`] puts the image in
+    /// once read. The render world's follower ([`view_swap`]) is told of the image now, before
+    /// the new one can reach the GPU, so it knows the view the materials hold.
+    ///
+    /// Refused (nothing changes) for a texture [`Self::reload_range`] leaves out, a level
+    /// outside its range or its own level now, and a texture with a reload pending. The
+    /// image's id on success.
+    pub fn reload_at(
+        &mut self,
+        path: &str,
+        usage: TextureUsage,
+        level: u32,
+        data: &GameData,
+        images: &Assets<Image>,
+        formats: Option<&CompressedImageFormatSupport>,
+    ) -> Result<AssetId<Image>, String> {
+        let (range, handle) = self.reload_range(path, usage, images)?;
+        let id = handle.id();
+        if !range.contains(&level) {
+            return Err(format!("level {level} is outside {}..={}", range.start(), range.end()));
+        }
+        let key = (path.to_string(), usage);
+        let r = self.residency.get(&key).ok_or("no residency record")?;
+        if r.top_level == level {
+            return Err(format!("it is at level {level} already"));
+        }
+        if self.reloads.iter().any(|p| p.key == key) {
+            return Err("a reload of it is pending".into());
+        }
+        let bc = formats.is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+        let (data, file) = (data.clone(), r.path.clone());
+        let priority = crate::read_pool::ReadPriority::new(crate::read_pool::ReadClass::Far, 0);
+        let (task, _) = crate::read_pool::spawn_at(priority, async move {
+            let mut times = ReadTimes::default();
+            let decoded = load_levels(&data, &file, false, usage, bc, None, LevelsOut::Exact(level), &mut times);
+            (decoded, times)
+        });
+        self.view_swaps.watch(id);
+        self.reloads.push(PendingReload { key, id, level, task });
+        Ok(id)
+    }
+
+    /// Whether reloads are pending ([`Self::reload_at`]).
+    pub fn reloading(&self) -> bool {
+        !self.reloads.is_empty()
+    }
+
+    /// Put in the images of the pending reloads once every one of them is read, all in this
+    /// frame [design: the reloads asked together land together, so what they cost shows in
+    /// one frame]; the number put in. Each keeps its handle, its GPU label and its sampler
+    /// (addressing and filtering, as [`filtering::publish`] sets for an image published now),
+    /// and its record's level follows. A reload that failed, or whose texture the cache let go
+    /// or gave another image meanwhile, changes nothing. Each outcome goes to
+    /// [`Self::take_reloaded`].
+    pub fn finish_reloads(&mut self, images: &mut Assets<Image>) -> usize {
+        if self.reloads.is_empty() || !self.reloads.iter().all(|p| p.task.is_finished()) {
+            return 0;
+        }
+        let mut applied = 0;
+        for mut pending in std::mem::take(&mut self.reloads) {
+            let Some((decoded, times)) = bevy::tasks::futures::check_ready(&mut pending.task) else {
+                self.view_swaps.unwatch(pending.id);
+                continue;
+            };
+            let result = self.apply_reload(&pending, decoded, images);
+            if result.is_ok() {
+                applied += 1;
+            } else {
+                self.view_swaps.unwatch(pending.id);
+            }
+            let (path, usage) = pending.key;
+            self.reloaded.push(TextureReloaded { path, usage, id: pending.id, level: pending.level, result, read: times.read, decode: times.decode });
+        }
+        applied
+    }
+
+    /// One reload's image put in place of the old one ([`Self::finish_reloads`]): the bytes
+    /// before and after, or why nothing changed.
+    fn apply_reload(&mut self, pending: &PendingReload, decoded: Result<DecodedTexture, String>, images: &mut Assets<Image>) -> Result<(u64, u64), String> {
+        let mut decoded = decoded?;
+        let held = self.map.get(&pending.key).and_then(Option::as_ref).is_some_and(|(h, _)| h.id() == pending.id);
+        if !held || !self.residency.contains_key(&pending.key) {
+            return Err("the cache let it go meanwhile".into());
+        }
+        let old = images.get(pending.id).ok_or("its image is gone")?;
+        if decoded.top_level != pending.level {
+            return Err(format!("read at level {} instead of {}", decoded.top_level, pending.level));
+        }
+        let before = crate::release::image_bytes(old);
+        decoded.image.texture_descriptor.label = old.texture_descriptor.label;
+        decoded.image.sampler = old.sampler.clone();
+        decoded.image.asset_usage = old.asset_usage;
+        filtering::publish(&mut decoded.image);
+        let after = crate::release::image_bytes(&decoded.image);
+        images.insert(pending.id, decoded.image).map_err(|e| format!("not put in: {e:?}"))?;
+        if let Some(r) = self.residency.get_mut(&pending.key) {
+            r.top_level = pending.level;
+        }
+        // The workers' copy of the cache names each image's format, which a level off the
+        // block grid changes (decoded on the CPU).
+        self.generation += 1;
+        Ok((before, after))
+    }
+
+    /// The reloads applied or given up since the last call ([`TextureReloaded`]).
+    pub fn take_reloaded(&mut self) -> Vec<TextureReloaded> {
+        std::mem::take(&mut self.reloaded)
+    }
+
+    /// The render world's follower of reloaded images ([`view_swap`]): how many material
+    /// slots took a new view ([`view_swap::TextureViewSwaps::take_slots_changed`]).
+    pub fn view_swaps(&self) -> &view_swap::TextureViewSwaps {
+        &self.view_swaps
     }
 }
 
@@ -3490,5 +3808,155 @@ mod kept_level_tests {
         let skip = mip_skip();
         assert_eq!((r.top_level, r.floor), (skip_levels(256, 256, 9, skip) as u32, u32::from(skip)));
         assert!(cache.residency("textures\\wall.dds", TextureUsage::Linear).is_none(), "not loaded in that role");
+    }
+
+    /// Wait for the pending reloads to be read and put in; their outcomes.
+    fn reloaded(cache: &mut TextureCache, images: &mut Assets<Image>) -> Vec<TextureReloaded> {
+        let start = std::time::Instant::now();
+        while cache.reloading() {
+            cache.finish_reloads(images);
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the reloads were read");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        cache.take_reloaded()
+    }
+
+    fn formats(bc: bool) -> CompressedImageFormatSupport {
+        CompressedImageFormatSupport(if bc { CompressedImageFormats::BC } else { CompressedImageFormats::empty() })
+    }
+
+    /// The image a reload puts in is the one a fresh load at that level gives, for BC1, BC3,
+    /// BC5 (both normal roles), BC7 and A8R8G8B8, with and without BC support, down a level and
+    /// back; the handle, its GPU label and its sampler stay, and the record follows.
+    #[test]
+    fn a_reload_gives_the_image_a_fresh_load_at_that_level_gives() {
+        let dir = Folder::new("reload");
+        let files: [(&str, Vec<u8>, &[TextureUsage]); 5] = [
+            ("dxt1.dds", blocks(b"DXT1", 256, 256, 8), &[TextureUsage::Color]),
+            ("dxt5.dds", blocks(b"DXT5", 256, 128, 16), &[TextureUsage::Color]),
+            ("ati2_n.dds", blocks(b"ATI2", 256, 256, 16), &[TextureUsage::Normal, TextureUsage::NormalTwoChannel]),
+            ("argb.dds", argb(128), &[TextureUsage::Linear]),
+            ("bc7.dds", bc7(256), &[TextureUsage::Color]),
+        ];
+        for (name, bytes, _) in &files {
+            dir.write(name, bytes);
+        }
+        let data = dir.data();
+        for (name, bytes, usages) in &files {
+            let path = fnv_vfs::normalize(&format!("textures\\{name}"));
+            for &usage in *usages {
+                for bc in [true, false] {
+                    if *name == "bc7.dds" && !bc {
+                        continue;
+                    }
+                    let what = format!("{name} {usage:?} bc {bc}");
+                    let (mut cache, mut images) = (TextureCache::default(), Assets::<Image>::default());
+                    let support = formats(bc);
+                    let (handle, _) = cache.exact(&path, usage, &data, &mut images, Some(&support)).unwrap_or_else(|| panic!("{what}: loaded"));
+                    let first = cache.residency(&path, usage).cloned().unwrap_or_else(|| panic!("{what}: a record"));
+                    assert_eq!((first.top_level, first.floor), (0, 0), "{what}: the tests' setting is Full");
+                    let label = images.get(&handle).unwrap().texture_descriptor.label;
+                    let sampler = images.get(&handle).unwrap().sampler.clone();
+                    for level in [1, 0] {
+                        assert_eq!(cache.reload_at(&path, usage, level, &data, &images, Some(&support)), Ok(handle.id()), "{what} level {level}");
+                        let done = reloaded(&mut cache, &mut images);
+                        assert_eq!(done.len(), 1, "{what} level {level}");
+                        assert!(done[0].result.is_ok(), "{what} level {level}: {:?}", done[0].result);
+                        let fresh = dds_image_levels(bytes, usage, bc, false, LevelsOut::Exact(level)).unwrap().image;
+                        let image = images.get(&handle).unwrap();
+                        assert_eq!(image.texture_descriptor.size, fresh.texture_descriptor.size, "{what} level {level}");
+                        assert_eq!(image.texture_descriptor.format, fresh.texture_descriptor.format, "{what} level {level}");
+                        assert_eq!(image.texture_descriptor.mip_level_count, fresh.texture_descriptor.mip_level_count, "{what} level {level}");
+                        assert!(image.data == fresh.data, "{what} level {level}: the image bytes differ");
+                        assert_eq!(image.texture_descriptor.label, label, "{what} level {level}");
+                        // The addressing is the old image's; the anisotropy is whatever the filtering
+                        // setting is now (`filtering::publish`), which other tests change.
+                        let addressing = |s: &ImageSampler| match s {
+                            ImageSampler::Descriptor(d) => format!("{:?} {:?} {:?}", d.address_mode_u, d.address_mode_v, d.address_mode_w),
+                            ImageSampler::Default => "default".to_string(),
+                        };
+                        assert_eq!(addressing(&image.sampler), addressing(&sampler), "{what} level {level}");
+                        let r = cache.residency(&path, usage).unwrap();
+                        assert_eq!((r.top_level, r.floor, r.file_levels), (level, 0, first.file_levels), "{what} level {level}");
+                    }
+                    // The way down and back asked the render world to watch the image twice.
+                    let watched = cache.view_swaps.take_asks();
+                    assert_eq!(watched, vec![view_swap::Ask::Watch(handle.id()); 2], "{what}");
+                }
+            }
+        }
+    }
+
+    /// After a reload the record holds the new level and the GPU ledger the new size; the
+    /// outcome says the bytes before and after.
+    #[test]
+    fn a_reload_moves_the_record_and_the_ledger() {
+        use crate::release::{image_bytes, GpuLedger};
+        let dir = Folder::new("reload-ledger");
+        dir.write("wall.dds", &blocks(b"DXT1", 256, 256, 8));
+        let data = dir.data();
+        let (mut cache, mut images) = (TextureCache::default(), Assets::<Image>::default());
+        let handle = cache.get("wall.dds", true, &data, &mut images, None).unwrap();
+        let mut ledger = GpuLedger::default();
+        ledger.count_textures(cache.handles(), &images);
+        let before = ledger.texture_bytes();
+        assert_eq!(before, image_bytes(images.get(&handle).unwrap()));
+        assert_eq!(ledger.textures_in_use, before, "the test holds the handle");
+
+        let path = "textures\\wall.dds";
+        cache.reload_at(path, TextureUsage::Color, 2, &data, &images, None).unwrap();
+        assert!(cache.reload_at(path, TextureUsage::Color, 1, &data, &images, None).is_err(), "one reload at a time");
+        let done = reloaded(&mut cache, &mut images);
+        let after = image_bytes(images.get(&handle).unwrap());
+        assert_eq!(done[0].result, Ok((before, after)));
+        assert_eq!((done[0].path.as_str(), done[0].usage, done[0].level, done[0].id), (path, TextureUsage::Color, 2, handle.id()));
+        // Two levels down: about a sixteenth.
+        assert!(after * 15 < before && after * 17 > before, "{before} -> {after}");
+        ledger.count_textures(cache.handles(), &images);
+        assert_eq!(ledger.texture_bytes(), after);
+        let r = cache.residency(path, TextureUsage::Color).unwrap();
+        assert_eq!((r.top_level, r.floor), (2, 0));
+        assert_eq!((images.get(&handle).unwrap().width(), cache.len()), (64, 1));
+    }
+
+    /// A reload refused, or one that fails, leaves the texture, its image and its record as
+    /// they were, and stops the render world's watch of it.
+    #[test]
+    fn a_refused_or_failed_reload_leaves_the_texture_as_it_was() {
+        let dir = Folder::new("reload-fail");
+        dir.write("wall.dds", &blocks(b"DXT1", 256, 256, 8));
+        dir.write("grass.dds", &blocks(b"DXT1", 256, 256, 8));
+        let data = dir.data();
+        let (mut cache, mut images) = (TextureCache::default(), Assets::<Image>::default());
+        let wall = cache.get("wall.dds", true, &data, &mut images, None).unwrap();
+        let (path, usage) = ("textures\\wall.dds", TextureUsage::Color);
+        let record = cache.residency(path, usage).cloned().unwrap();
+        let image = images.get(&wall).unwrap().clone();
+        let same = |cache: &TextureCache, images: &Assets<Image>, what: &str| {
+            let now = images.get(&wall).unwrap();
+            assert!(now.data == image.data && now.texture_descriptor == image.texture_descriptor, "{what}: the image changed");
+            assert_eq!(cache.residency(path, usage), Some(&record), "{what}: the record changed");
+        };
+
+        // Refused: its own level, past the three levels kept (9 in the file: 6 at most), not
+        // held, and a texture with a clamped copy.
+        assert!(cache.reload_at(path, usage, 0, &data, &images, None).is_err());
+        assert!(cache.reload_at(path, usage, 7, &data, &images, None).is_err());
+        assert!(cache.reload_at(path, TextureUsage::Linear, 1, &data, &images, None).is_err());
+        let _grass = cache.get_clamped("grass.dds", true, &data, &mut images, None).unwrap();
+        let _grass_plain = cache.get("grass.dds", true, &data, &mut images, None).unwrap();
+        assert!(cache.reload_at("textures\\grass.dds", usage, 1, &data, &images, None).is_err());
+        assert!(!cache.reloading());
+        assert!(cache.view_swaps.take_asks().is_empty(), "nothing watched");
+        assert_eq!(cache.reload_candidates(&images).iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec![path]);
+        same(&cache, &images, "refused");
+
+        // Failed: the file is gone by the time it is read.
+        std::fs::remove_file(dir.0.join("textures").join("wall.dds")).unwrap();
+        cache.reload_at(path, usage, 1, &data, &images, None).unwrap();
+        let done = reloaded(&mut cache, &mut images);
+        assert!(done[0].result.is_err(), "{:?}", done[0].result);
+        same(&cache, &images, "failed");
+        assert_eq!(cache.view_swaps.take_asks(), vec![view_swap::Ask::Watch(wall.id()), view_swap::Ask::Unwatch(wall.id())]);
     }
 }

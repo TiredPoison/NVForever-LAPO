@@ -219,7 +219,10 @@ impl Plugin for ArchivePlugin {
         app.add_plugins(crate::nif_material::NifMaterialPlugin)
             .insert_resource(self.0.clone())
             .init_resource::<crate::texture::TextureCache>()
-            .init_resource::<crate::model::ModelCache>();
+            .init_resource::<crate::model::ModelCache>()
+            // Materials follow a texture reloaded in place (texture/view_swap.rs; idle unless
+            // a reload is asked for).
+            .add_plugins(crate::texture::view_swap::TextureViewSwapPlugin);
     }
 }
 
