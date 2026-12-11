@@ -17,7 +17,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 use bevy::asset::AssetHandleProvider;
 use fnv_dds::{block_alpha, to_rgba8, Dds, DdsHeader, DdsLevels, Format};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The interpretation requested by a texture consumer. Linear data is never
@@ -108,6 +108,11 @@ pub struct Residency {
     /// the largest level a texture is ever to be loaded at. A small texture may keep levels
     /// above it ([`skip_levels`]), so `top_level` can be less.
     pub floor: u32,
+    /// Loaded below its floor by texture streaming's start rule ([`stream_start_level`]) and
+    /// still streaming's to change: false for every texture while streaming is off, and set
+    /// false for good once something other than a world model asks for the texture
+    /// ([`TextureCache::stream_census`]).
+    pub streamed: bool,
 }
 
 type CachedTexture = (Handle<Image>, TextureFormat, bool);
@@ -140,6 +145,10 @@ pub struct TextureCache {
     /// The render world's follower of reloaded images ([`view_swap`]), told of each image
     /// as its reload is asked for.
     pub(crate) view_swaps: view_swap::TextureViewSwaps,
+    /// Textures streaming loaded low that something other than a world model asked for since
+    /// (pinned: [`WorkerTextures::stream_request`]), to be put back at their floor once
+    /// ([`Self::stream_census`]).
+    restores: std::collections::HashSet<(String, TextureUsage)>,
 }
 
 impl TextureCache {
@@ -193,6 +202,10 @@ pub struct WorkerTextures {
     /// Authored material sets' scalar files and warnings (`crate::authored::find`), shared
     /// by the main thread and the workers.
     pub(crate) authored: crate::authored::Memo,
+    /// Texture streaming only: the cache keys asked for outside a world model's preparation
+    /// ([`stream_scope`]), which therefore load at their floor and are never streamed
+    /// ([`Self::stream_request`]). Empty while streaming is off.
+    pinned: Mutex<std::collections::HashSet<(String, TextureUsage)>>,
 }
 
 struct WorkerTexture {
@@ -250,13 +263,15 @@ fn worker_texture_key(
     images: &AssetHandleProvider,
     bc_supported: bool,
 ) -> Option<(Handle<Image>, TextureFormat, bool)> {
+    // Before the list is looked in: a request outside a world model pins the texture.
+    let stream = workers.stream_request(&key.0, key.1);
     if let Some(found) = cached.get(&key) {
         return Some(found.clone());
     }
     let usage = key.1;
     workers.load_once(key, images, |key_path| {
         let (path, cube) = split_cube(key_path);
-        let mut decoded = load_file(data, path, cube, usage, bc_supported, None, mip_skip())?;
+        let mut decoded = load_file_as(data, path, cube, usage, bc_supported, None, mip_skip(), stream)?;
         decoded.image.texture_descriptor.label = Some(folder_label(path));
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
         let size = decoded.image.texture_descriptor.size;
@@ -355,6 +370,25 @@ impl TextureWarmer {
 }
 
 impl WorkerTextures {
+    /// Texture streaming's say on a request for the texture at cache key `key`: whether its
+    /// first load may start low ([`stream_start_level`]). Always false while streaming is off
+    /// (one atomic load, nothing else). With it on: a request outside a world model's
+    /// preparation ([`stream_scope`]) pins the key (it loads at its floor, and a copy already
+    /// loaded low is put back: [`TextureCache::stream_census`]), and a pinned key, a
+    /// first-person, Pip-Boy, landscape or interface file ([`streams_by_path`]) never starts low.
+    fn stream_request(&self, path: &str, usage: TextureUsage) -> bool {
+        if !streaming() {
+            return false;
+        }
+        let key = (path.to_string(), usage);
+        let mut pinned = self.pinned.lock().expect("pinned textures");
+        if !stream_scope_active() {
+            pinned.insert(key);
+            return false;
+        }
+        streams_by_path(path) && !pinned.contains(&key)
+    }
+
     fn load_gate(&self, key: &(String, TextureUsage)) -> Arc<Mutex<()>> {
         let mut loading = self.loading.lock().expect("worker texture gates");
         if let Some(gate) = loading.get(key).and_then(Weak::upgrade) {
@@ -460,6 +494,79 @@ pub fn mip_skip() -> u8 {
     MIP_SKIP.load(Ordering::Relaxed)
 }
 
+/// Texture streaming (nvforever `texture_streaming.rs`): when on, a world texture's first load
+/// starts a little blurrier than the Texture size setting allows ([`stream_start_level`]) and
+/// the game reloads it sharper where it is seen big ([`TextureCache::reload_at`]). Off by
+/// default; set once at the start, before any texture loads.
+static STREAMING: AtomicBool = AtomicBool::new(false);
+
+/// Turn texture streaming's start rule on or off for textures loaded from now on.
+pub fn set_streaming(on: bool) {
+    STREAMING.store(on, Ordering::Relaxed);
+}
+
+/// Whether texture streaming's start rule is on ([`set_streaming`]).
+pub fn streaming() -> bool {
+    STREAMING.load(Ordering::Relaxed)
+}
+
+/// Levels the start rule leaves out beyond the floor ([`stream_start_level`]). [design: two
+/// levels is a sixteenth of the memory, sharp enough for a thing a few metres off on a 1080p
+/// screen; the streamer reloads what is seen bigger within a second]
+pub const STREAM_START_EXTRA_LEVELS: u32 = 2;
+
+/// The file level a streamed texture's first load starts at, for a texture whose floor (the
+/// Texture size setting's levels left out) is `floor` in a file of `file_levels` levels:
+/// `min(floor + 2, file_levels - 3)`, so never sharper than the setting allows and never with
+/// fewer than three levels left. `None` when the file is too short for any level at or past
+/// the floor to leave three (such a texture loads as the setting says and is not streamed).
+pub fn stream_start_level(floor: u32, file_levels: u32) -> Option<u32> {
+    let blurriest = file_levels.checked_sub(MIP_SKIP_MIN_LEVELS)?;
+    (floor <= blurriest).then(|| (floor + STREAM_START_EXTRA_LEVELS).min(blurriest))
+}
+
+/// Whether the file at a texture's resolved path may be streamed at all: not a first-person
+/// twin ([`is_first_person_texture`]), and not in the Pip-Boy's, the landscape's or the
+/// interface's folders. [design: the arms, weapon and Pip-Boy are always seen close; the
+/// landscape bakes its layers into each cell (nvforever `terrain_surface.rs`), which a reload
+/// would make bake again; interface pictures are laid out by their size]
+pub fn streams_by_path(path: &str) -> bool {
+    if is_first_person_texture(path) {
+        return false;
+    }
+    let lower = format!("\\{}", path.to_ascii_lowercase());
+    !["\\pipboy3000\\", "\\landscape\\", "\\interface\\"].iter().any(|folder| lower.contains(folder))
+}
+
+thread_local! {
+    /// Whether this thread is preparing a world model now ([`stream_scope`]).
+    static STREAM_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, texture requests on this thread come from a world model's preparation and may
+/// start low (`true`), or come from something else and pin their texture (`false`): see
+/// [`WorkerTextures::stream_request`]. The thread's previous state comes back when it drops.
+pub struct StreamScope {
+    was: bool,
+}
+
+/// Enter a [`StreamScope`] for this thread (nvf-assets `model.rs` holds one while it prepares
+/// a model: on for a world model, off for a first-person one).
+pub fn stream_scope(on: bool) -> StreamScope {
+    StreamScope { was: STREAM_SCOPE.with(|s| s.replace(on)) }
+}
+
+impl Drop for StreamScope {
+    fn drop(&mut self) {
+        STREAM_SCOPE.with(|s| s.set(self.was));
+    }
+}
+
+/// Whether this thread is in a world model's [`StreamScope`].
+fn stream_scope_active() -> bool {
+    STREAM_SCOPE.with(std::cell::Cell::get)
+}
+
 pub fn sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
@@ -518,6 +625,9 @@ enum LevelsOut {
     /// Exactly this many of the file's largest levels (the caller checked that the levels
     /// left are enough: [`TextureCache::reload_at`]).
     Exact(u32),
+    /// Texture streaming's first load of a texture whose floor is the setting's request:
+    /// [`stream_start_level`], or the setting's count where the file is too short for it.
+    Start(u8),
 }
 
 impl LevelsOut {
@@ -526,6 +636,7 @@ impl LevelsOut {
         match self {
             LevelsOut::Setting(requested) => skip_levels(width, height, levels, requested),
             LevelsOut::Exact(n) => n as usize,
+            LevelsOut::Start(floor) => stream_start_level(u32::from(floor), levels).map_or_else(|| skip_levels(width, height, levels, floor), |l| l as usize),
         }
     }
 
@@ -534,6 +645,7 @@ impl LevelsOut {
         match self {
             LevelsOut::Setting(requested) => requested > 0,
             LevelsOut::Exact(n) => n > 0,
+            LevelsOut::Start(_) => true,
         }
     }
 }
@@ -851,8 +963,19 @@ fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, out
 /// are read ([`read_kept_levels`]); when that does not apply or fails, the file is read whole
 /// and decoded as before, so the image is the same either way. A flat texture's image comes
 /// with its residency record ([`Residency`]).
+#[cfg(test)]
 fn load_file(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_supported: bool, ahead: Option<Vec<u8>>, skip: u8) -> Result<DecodedTexture, String> {
-    let mut decoded = load_levels(data, file, cube, usage, bc_supported, ahead, LevelsOut::Setting(skip), &mut ReadTimes::default())?;
+    load_file_as(data, file, cube, usage, bc_supported, ahead, skip, false)
+}
+
+/// [`load_file`], with texture streaming's start rule when `stream` is set (the caller asked
+/// [`WorkerTextures::stream_request`]): a flat texture whose file is long enough
+/// ([`stream_start_level`]) starts at that level, and its record says it is streamed.
+#[allow(clippy::too_many_arguments)]
+fn load_file_as(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_supported: bool, ahead: Option<Vec<u8>>, skip: u8, stream: bool) -> Result<DecodedTexture, String> {
+    let stream = stream && !cube;
+    let out = if stream { LevelsOut::Start(skip) } else { LevelsOut::Setting(skip) };
+    let mut decoded = load_levels(data, file, cube, usage, bc_supported, ahead, out, &mut ReadTimes::default())?;
     if !cube {
         decoded.residency = Some(Residency {
             path: file.to_string(),
@@ -860,6 +983,7 @@ fn load_file(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc_su
             file_levels: decoded.file_levels,
             top_level: decoded.top_level,
             floor: u32::from(skip),
+            streamed: stream && stream_start_level(u32::from(skip), decoded.file_levels).is_some(),
         });
     }
     Ok(decoded)
@@ -1523,6 +1647,9 @@ impl TextureCache {
         images: &mut Assets<Image>,
         formats: Option<&CompressedImageFormatSupport>,
     ) -> Option<CachedTexture> {
+        // Before the cache is looked in: a request outside a world model pins the texture.
+        // A clamped copy is never streamed.
+        let stream = self.workers.stream_request(&path, usage) && !clamp;
         if let Some(h) = (if clamp { &self.clamped } else { &self.map }).get(&(path.clone(), usage)) {
             return h.clone();
         }
@@ -1564,11 +1691,17 @@ impl TextureCache {
         // The file behind the key: a cube map's key is its path with [`CUBE_KEY`] added.
         let (file, cube) = split_cube(&path);
         let ahead = self.ahead.remove(file).map(|(bytes, _)| bytes);
-        let result = load_file(data, file, cube, usage, bc, ahead, mip_skip());
+        let result = load_file_as(data, file, cube, usage, bc, ahead, mip_skip(), stream);
         let handle = match result {
             Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source, residency, .. }) => {
                 if let Some(r) = residency {
-                    self.residency.insert((path.clone(), usage), r);
+                    if clamp && streaming() {
+                        // The record stays the plain image's, which streaming may have loaded
+                        // at another level than this copy's.
+                        self.residency.entry((path.clone(), usage)).or_insert(r);
+                    } else {
+                        self.residency.insert((path.clone(), usage), r);
+                    }
                 }
                 image.texture_descriptor.label = Some(folder_label(file));
                 crate::authored::srgb_warning(&self.workers.authored, file, usage, srgb_code);
@@ -1815,6 +1948,67 @@ impl TextureCache {
     pub fn view_swaps(&self) -> &view_swap::TextureViewSwaps {
         &self.view_swaps
     }
+
+    /// What texture streaming (nvforever `texture_streaming.rs`) may change now: the textures
+    /// its start rule loaded low that it still owns ([`Residency::streamed`]) and that may be
+    /// reloaded ([`Self::reload_at`]), and the ones to put back at their floor. A streamed
+    /// texture that something other than a world model has asked for since (pinned:
+    /// [`WorkerTextures::stream_request`]) stops being streamed here, for good, and is listed
+    /// to be put back while it is below its floor. Empty while streaming is off.
+    pub fn stream_census(&mut self, images: &Assets<Image>) -> StreamCensus {
+        if !streaming() {
+            return StreamCensus::default();
+        }
+        {
+            let pinned = self.workers.pinned.lock().expect("pinned textures");
+            for (key, r) in self.residency.iter_mut() {
+                if r.streamed && pinned.contains(key) {
+                    r.streamed = false;
+                    if r.top_level > r.floor {
+                        self.restores.insert(key.clone());
+                    }
+                }
+            }
+        }
+        let residency = &self.residency;
+        self.restores.retain(|key| residency.get(key).is_some_and(|r| !r.streamed && r.top_level > r.floor));
+        let entry = |key: &(String, TextureUsage)| -> Option<StreamedTexture> {
+            let r = self.residency.get(key)?;
+            let (_, handle) = self.reload_range(&key.0, key.1, images).ok()?;
+            let size = images.get(handle.id())?.texture_descriptor.size;
+            let file_side = (u64::from(size.width.max(size.height)) << r.top_level).min(u64::from(u32::MAX)) as u32;
+            Some(StreamedTexture { path: key.0.clone(), usage: key.1, id: handle.id(), top_level: r.top_level, floor: r.floor, file_levels: r.file_levels, file_side })
+        };
+        StreamCensus {
+            streamed: self.residency.iter().filter(|(_, r)| r.streamed).filter_map(|(key, _)| entry(key)).collect(),
+            restore: self.restores.iter().filter_map(entry).collect(),
+        }
+    }
+}
+
+/// A texture texture streaming may reload ([`TextureCache::stream_census`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamedTexture {
+    /// The cache key's resolved path and role, as [`TextureCache::reload_at`] takes them.
+    pub path: String,
+    pub usage: TextureUsage,
+    /// Its image, the same handle across reloads.
+    pub id: AssetId<Image>,
+    /// The file's level it starts at now, its floor ([`Residency::floor`]) and the file's levels.
+    pub top_level: u32,
+    pub floor: u32,
+    pub file_levels: u32,
+    /// The longer side of the file's own largest level, in texels.
+    pub file_side: u32,
+}
+
+/// What texture streaming may change now ([`TextureCache::stream_census`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamCensus {
+    /// The textures it owns.
+    pub streamed: Vec<StreamedTexture>,
+    /// Textures it loaded low that are pinned since, to be put back at their floor once.
+    pub restore: Vec<StreamedTexture>,
 }
 
 /// How a texture's alpha is spread over its top level: the shares of texels that are clear
@@ -3746,6 +3940,7 @@ mod kept_level_tests {
                             file_levels: whole.file_levels,
                             top_level: whole.top_level,
                             floor: u32::from(skip),
+                            streamed: false,
                         };
                         assert_eq!(loaded.residency, Some(residency), "{what}");
                     }
