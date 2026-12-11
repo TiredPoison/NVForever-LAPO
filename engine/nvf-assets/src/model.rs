@@ -1004,6 +1004,11 @@ pub struct ModelCache {
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
+    /// The meshes each cached model drew that the other variants of its file may share
+    /// ([`SharedGeometry`]): by path, then by cache key, each mesh by its [`GeometryKey`]
+    /// and asset id. No handle is held here: the handles are the cached models' own, so an
+    /// entry is no reason to keep a mesh.
+    geometry: HashMap<String, HashMap<String, DrawnGeometry>>,
 }
 
 impl ModelCache {
@@ -1043,9 +1048,11 @@ impl ModelCache {
     /// time (`crate::release`); the number dropped.
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m))));
+        let copies = self.mesh_copies();
+        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m, &copies))));
         let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
+            self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
                 for h in m.shapes.iter().map(|s| &s.material).chain(rig) {
@@ -1102,24 +1109,192 @@ impl ModelCache {
 }
 
 /// Whether anything besides the cache holds a prepared model: its `Arc` (rigs, other
-/// caches) or a handle of its shapes or rig (spawned entities).
-fn model_in_use(m: &Arc<PreparedModel>) -> bool {
+/// caches) or a handle of its shapes or rig (spawned entities). `mesh_copies`: the copies of
+/// each mesh handle the whole cache holds ([`ModelCache::mesh_copies`]).
+///
+/// [design] A mesh is counted against the copies of every cached model, not of this one
+/// alone: variants of a file share the meshes they draw alike ([`SharedGeometry`]), and
+/// counted against its own copies only, each variant would see the others' copies as a
+/// holder and none would ever go. A mesh no other entry shares counts as before. A holder
+/// of a shared mesh cannot be told apart by variant, so every variant sharing it stays
+/// while it is drawn (they go together once nothing draws it); materials and skins are
+/// never shared and count per entry as before.
+fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> bool {
     if Arc::strong_count(m) > 1 {
         return true;
     }
+    let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+        if let Handle::Strong(a) = mesh {
+            if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
+                return true;
+            }
+        }
+    }
     let mut h = crate::release::Holders::default();
     for s in &m.shapes {
-        h.add(&s.mesh);
         h.add(&s.material);
     }
     for s in m.rig.iter().flat_map(|r| &r.shapes) {
-        h.add(&s.mesh);
         h.add(&s.material);
         if let Some((b, _)) = &s.skin {
             h.add(b);
         }
     }
     h.held_elsewhere()
+}
+
+/// [design] A drawn mesh by its shape's block and a hash of everything the GPU is given of
+/// it ([`geometry_key`]).
+pub(crate) type GeometryKey = (u32, u64);
+
+/// The shareable meshes one preparation drew, each by its key and asset id.
+type DrawnGeometry = Vec<(GeometryKey, AssetId<Mesh>)>;
+
+/// The path part of a cache key: the marks of the variants follow it (`model_key`, `|cpu`,
+/// `|swap…`, `|1stperson`, `|attachment`, `|actor-idle-…`). Archive paths hold no `|`.
+fn path_of_key(key: &str) -> &str {
+    key.split_once('|').map_or(key, |(path, _)| path)
+}
+
+/// [design] Geometry shared between the variants of one file (performance roadmap item 16).
+///
+/// A file is cached once per variant: plain, with CPU meshes, first person, each list of
+/// alternate textures, for attachments, per external idle. Each variant used to make every
+/// mesh again, so the same vertex and index buffers went to the GPU once per variant. Now a
+/// preparation is offered the meshes the cached variants of its file drew, by
+/// [`GeometryKey`]: a mesh it makes with the same key is not put in the stores; the
+/// sibling's handle is taken instead. Materials (and skins) are always its own.
+///
+/// What may share is decided by the mesh itself, not by the kind of variant: the key hashes
+/// the finished mesh, after the material build changed it. A texture swap or the first-person
+/// form usually draws the same arrays, but not always: a swap that adds a normal map (or an
+/// authored set with one) gives the mesh tangents the base lacks, and then the hashes differ
+/// and the variant keeps a mesh of its own. Never shared: meshes whose vertices morph (their
+/// data stays in the main world and is rewritten by mesh id, `crate::morph`) and the rig's
+/// skinned copies (each with skinned bounds and bind poses of its own).
+///
+/// Only what is already cached is offered: a variant prepared while its base is still on a
+/// worker thread makes meshes of its own, as before. The file is still read and parsed for
+/// each variant (its materials need its properties); only the GPU copies are saved.
+#[derive(Default)]
+pub(crate) struct SharedGeometry {
+    /// The cached siblings' meshes this preparation may take.
+    offered: HashMap<GeometryKey, Handle<Mesh>>,
+    /// The meshes this preparation drew that a later sibling may take: made here or taken.
+    drawn: DrawnGeometry,
+}
+
+impl SharedGeometry {
+    /// The mesh for a shape's finished `mesh` (`block`: the shape's block): a cached
+    /// sibling's with the same geometry, else `mesh` put into `sink`. `shareable`: false for
+    /// a mesh that must stay this variant's own (see the type's notes).
+    fn mesh(&mut self, sink: &mut impl ModelSink, block: u32, mesh: Mesh, shareable: bool) -> Handle<Mesh> {
+        let key = if shareable { geometry_key(block, &mesh) } else { None };
+        let handle = match key.and_then(|k| self.offered.get(&k)) {
+            Some(h) => h.clone(),
+            None => sink.mesh(mesh),
+        };
+        if let Some(k) = key {
+            self.drawn.push((k, handle.id()));
+        }
+        handle
+    }
+}
+
+/// [design] The key a drawn mesh is shared by ([`SharedGeometry`]): the shape's block and a
+/// hash of the mesh's topology, asset usage, ray-tracing flag, box, every attribute (id,
+/// format and bytes, in the mesh's own attribute order) and its indices. Two meshes of a
+/// file's shape with the same key are taken to be the same: a 64 bit hash (the fixed
+/// foldhash state, the same on every thread), compared only between meshes of one shape of
+/// one file. `None` for a mesh whose data is gone (taken by the renderer) or that has
+/// skinned bounds.
+fn geometry_key(block: u32, mesh: &Mesh) -> Option<GeometryKey> {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    if mesh.skinned_mesh_bounds().is_some() {
+        return None;
+    }
+    let attributes = mesh.try_attributes().ok()?;
+    let mut h = bevy::platform::hash::FixedHasher.build_hasher();
+    mesh.primitive_topology().hash(&mut h);
+    mesh.asset_usage.hash(&mut h);
+    mesh.enable_raytracing.hash(&mut h);
+    mesh.final_aabb.as_ref().map(|b| [b.min, b.max].map(|p| p.to_array().map(f32::to_bits))).hash(&mut h);
+    for (attribute, values) in attributes {
+        attribute.id.hash(&mut h);
+        attribute.format.hash(&mut h);
+        let bytes = values.get_bytes();
+        bytes.len().hash(&mut h);
+        h.write(bytes);
+    }
+    match mesh.try_indices() {
+        Ok(bevy::mesh::Indices::U16(i)) => {
+            1u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        Ok(bevy::mesh::Indices::U32(i)) => {
+            2u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        Err(_) => 0u8.hash(&mut h),
+    }
+    Some((block, h.finish()))
+}
+
+impl ModelCache {
+    /// Put a prepared model (`None`: a failure) under `key`, with the meshes it drew that
+    /// the other variants of its file may share ([`SharedGeometry::drawn`]).
+    fn put(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) {
+        if m.is_some() && !drawn.is_empty() {
+            self.geometry.entry(path_of_key(&key).to_string()).or_default().insert(key.clone(), drawn);
+        }
+        self.map.insert(key, m);
+    }
+
+    /// What the cached variants of the model at `path` (normalised) offer a new variant
+    /// ([`SharedGeometry`]): their shareable meshes by key, the handles their own.
+    fn shared_geometry(&self, path: &str) -> SharedGeometry {
+        let mut offered = HashMap::new();
+        for (key, drawn) in self.geometry.get(path).into_iter().flatten() {
+            let Some(Some(m)) = self.map.get(key) else { continue };
+            for (k, id) in drawn {
+                if offered.contains_key(k) {
+                    continue;
+                }
+                let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(rig).find(|h| h.id() == *id) {
+                    offered.insert(*k, h.clone());
+                }
+            }
+        }
+        SharedGeometry { offered, drawn: Vec::new() }
+    }
+
+    /// Forget the shareable meshes of the entry under `key` (it is being dropped).
+    fn forget_geometry(&mut self, key: &str) {
+        let path = path_of_key(key);
+        if let Some(keys) = self.geometry.get_mut(path) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.geometry.remove(path);
+            }
+        }
+    }
+
+    /// The copies of each mesh handle the cached models hold, all entries told, by the
+    /// handle's shared pointer (as `release::Holders` tells them): for [`model_in_use`].
+    fn mesh_copies(&self) -> HashMap<usize, usize> {
+        let mut out = HashMap::new();
+        for m in self.map.values().flatten() {
+            let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+            for h in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
+                if let Handle::Strong(a) = h {
+                    *out.entry(Arc::as_ptr(a) as usize).or_insert(0) += 1;
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The asset stores [`prepare_into`] puts a model's meshes, materials and skins into.
@@ -1298,8 +1473,9 @@ pub(crate) fn is_lod_model(path: &str) -> bool {
     fnv_vfs::normalize(path).starts_with("meshes\\landscape\\lod\\")
 }
 
-/// A model prepared on a worker thread, waiting for the main thread.
-type Fetched = (Result<PreparedModel, String>, DeferredAssets);
+/// A model prepared on a worker thread, waiting for the main thread, with the meshes it
+/// drew that its file's other variants may share ([`SharedGeometry`]).
+type Fetched = (Result<PreparedModel, String>, DeferredAssets, DrawnGeometry);
 
 /// The cache key of a model: its normalised path, marked for the copy that keeps CPU
 /// meshes, for the first-person copy and for a list of alternate textures (by the list's
@@ -1528,16 +1704,18 @@ impl ModelCtx<'_> {
         let path = fnv_vfs::normalize(path);
         let key = format!("{}|attachment", model_key(&path, false, false, &[]));
         if let Some(model) = self.cache.map.get(&key) { return model.clone(); }
+        let mut share = self.cache.shared_geometry(&path);
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
+        let asked = Asked { attachments: true, ..default() };
+        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, asked, &mut share)) {
             Ok(model) => Some(Arc::new(model)),
             Err(error) => { crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {error}")); None }
         };
-        self.cache.map.insert(key, model.clone());
+        self.cache.put(key, model.clone(), share.drawn);
         model
     }
 
@@ -1608,14 +1786,15 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return self.take_in(key, f);
         }
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps) {
+        let mut share = self.cache.shared_geometry(&path);
+        let m = match self.prepare(&path, keep_cpu, first_person, swaps, &mut share) {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
                 None
             }
         };
-        self.cache.map.insert(key, m.clone());
+        self.cache.put(key, m.clone(), share.drawn);
         m
     }
 
@@ -1676,11 +1855,14 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
+        // The meshes of the variants already cached; a variant still under way offers none
+        // (`SharedGeometry`).
+        let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
         let task = crate::read_pool::spawn_measured(async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
+            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps, &mut share);
             crate::read_pool::record_ready(asked);
-            (m, sink.out)
+            (m, sink.out, share.drawn)
         });
         self.cache.fetching.insert(key, task);
     }
@@ -1799,7 +1981,7 @@ impl ModelCtx<'_> {
 
     /// Put one model prepared on a worker thread into the stores and the cache (unless
     /// it was prepared here meanwhile).
-    fn take_in(&mut self, key: String, (m, out): Fetched) -> Option<Arc<PreparedModel>> {
+    fn take_in(&mut self, key: String, (m, out, drawn): Fetched) -> Option<Arc<PreparedModel>> {
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -1811,7 +1993,7 @@ impl ModelCtx<'_> {
                 None
             }
         };
-        self.cache.map.insert(key, m.clone());
+        self.cache.put(key, m.clone(), drawn);
         m
     }
 
@@ -1823,18 +2005,20 @@ impl ModelCtx<'_> {
         if let Some(model) = self.cache.map.get(&key) {
             return model.clone();
         }
+        let mut share = self.cache.shared_geometry(&path);
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
+        let asked = Asked { external: Some(clip), ..default() };
+        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, asked, &mut share))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
-        self.cache.map.insert(key, model.clone());
+        self.cache.put(key, model.clone(), share.drawn);
         model
     }
 
-    fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
+    fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], share: &mut SharedGeometry) -> Result<PreparedModel, String> {
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
@@ -1842,18 +2026,36 @@ impl ModelCtx<'_> {
             bindposes: &mut self.bindposes,
             morphs: &mut self.cache.morphs,
         };
-        prepare_into(&mut stores, path, keep_cpu, first_person, swaps)
+        prepare_into(&mut stores, path, keep_cpu, first_person, swaps, share)
     }
 }
 
 /// Prepare the model at `path` (normalised) into `sink`'s asset stores: on the main
-/// thread ([`Stores`]) or on a worker thread ([`Deferred`]).
+/// thread ([`Stores`]) or on a worker thread ([`Deferred`]), taking the meshes `share`
+/// offers where they are the same ([`SharedGeometry`]).
 /// A panic while preparing is that model's failure, not the game's (guard.rs).
-fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
-    crate::guard::guarded(|| prepare_unguarded(sink, path, keep_cpu, first_person, swaps, false, None))
+fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    crate::guard::guarded(|| prepare_unguarded(sink, path, Asked { keep_cpu, first_person, swaps, ..default() }, share))
 }
 
-fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], attachments: bool, external: Option<&Clip>) -> Result<PreparedModel, String> {
+/// Which variant of a model [`prepare_unguarded`] makes: the marks of its cache key
+/// (`model_key`), with the attachment copy's scene graph and an external idle's clip.
+#[derive(Clone, Copy, Default)]
+struct Asked<'a> {
+    /// Keep a CPU copy of every shape's mesh ([`PreparedShape::cpu`]).
+    keep_cpu: bool,
+    /// The first-person form of the textures.
+    first_person: bool,
+    /// A record's alternate textures.
+    swaps: &'a [AltTexture],
+    /// Capture the scene graph for [`ModelCtx::model_for_attachment`].
+    attachments: bool,
+    /// An external idle's clip ([`ModelCtx::model_for_idle`]).
+    external: Option<&'a Clip>,
+}
+
+fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    let Asked { keep_cpu, first_person, swaps, attachments, external } = asked;
     let game = sink.data().clone();
     // Where this file's time goes, for the exit's summary (#3149).
     let mut timed = crate::load_times::Timed::start(&crate::load_times::DRAWN);
@@ -2243,7 +2445,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             }
             _ => None,
         };
-        let mesh = sink.mesh(mesh);
+        // The finished mesh, or a cached sibling's with the same geometry (`SharedGeometry`);
+        // a morphing mesh is always the variant's own.
+        let shareable = morph.is_none() && managed_morph.is_none();
+        let mesh = share.mesh(&mut *sink, o.block as u32, mesh, shareable);
         if let Some(m) = &morph {
             sink.morph(mesh.id(), m.clone());
             if let Some((skinned, ..)) = &rig_skinned {
@@ -2518,6 +2723,82 @@ mod tests {
         assert_eq!(cache.held(), 1);
         assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 700.0 + crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
         assert_eq!((cache.held(), cache.len()), (0, 1));
+    }
+
+    fn shape_of(mesh: &Handle<Mesh>, material: Handle<NifMaterial>, block: u32) -> PreparedShape {
+        PreparedShape {
+            mesh: mesh.clone(),
+            material,
+            transform: Affine3A::IDENTITY,
+            name: None,
+            ancestors: Vec::new(),
+            node: None,
+            own: Affine3A::IDENTITY,
+            cpu: None,
+            segments: Vec::new(),
+            external_emittance: false,
+            look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block,
+        }
+    }
+
+    /// Two variants of a file that share a mesh (`SharedGeometry`): each counts the other's
+    /// copy as the cache's own, so both stay while anything draws the mesh and both go once
+    /// nothing does (counted per entry, each would hold the other forever). What they offer
+    /// a new variant goes with them.
+    #[test]
+    fn variants_sharing_a_mesh_go_together_once_nothing_draws_it() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let own = meshes.add(Mesh::from(Cuboid::default()));
+        let key: GeometryKey = (3, 7);
+        let mut cache = ModelCache::default();
+        for k in [r"meshes\a.nif", r"meshes\a.nif|swap0000000000000001"] {
+            let material = materials.add(crate::nif_material::nif_material(StandardMaterial::default()));
+            let model = PreparedModel { shapes: vec![shape_of(&mesh, material, 3)], ..default() };
+            cache.put(k.into(), Some(Arc::new(model)), vec![(key, mesh.id())]);
+        }
+        // Another file's entry is not offered.
+        let material = materials.add(crate::nif_material::nif_material(StandardMaterial::default()));
+        cache.put(r"meshes\b.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape_of(&own, material, 3)], ..default() })), vec![((3, 8), own.id())]);
+        let offered = cache.shared_geometry(r"meshes\a.nif").offered;
+        assert_eq!(offered.iter().map(|(k, h)| (*k, h.id())).collect::<Vec<_>>(), vec![(key, mesh.id())]);
+        drop(offered);
+        assert!(cache.shared_geometry(r"meshes\c.nif").offered.is_empty());
+        let spawned = mesh.clone();
+        drop((mesh, own));
+        let (mut sweeps, mut hints) = (crate::release::ModelSweeps::default(), crate::release::ImageHints::default());
+        // Drawn: both kept however long; b.nif, drawn by nothing, goes after its grace time.
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, 0.0, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, crate::release::KEEP_UNUSED_SECS, Default::default()), 1);
+        assert_eq!(cache.held(), 2, "the variants sharing a drawn mesh stay");
+        drop(spawned);
+        let t = 2.0 * crate::release::KEEP_UNUSED_SECS;
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, t, Default::default()), 0);
+        assert_eq!(cache.release(&mut sweeps, &mut hints, &materials, t + crate::release::KEEP_UNUSED_SECS, Default::default()), 2, "nothing draws it: both go");
+        assert!(cache.geometry.is_empty() && cache.shared_geometry(r"meshes\a.nif").offered.is_empty());
+    }
+
+    /// A mesh's geometry key follows its block and its arrays: the same arrays give the same
+    /// key, tangents added (a texture swap that brings a normal map) or another index order
+    /// another; a mesh with skinned bounds (the rig's skinned copy) has none.
+    #[test]
+    fn a_meshs_geometry_key_follows_its_arrays() {
+        let a = quad(0.0, false);
+        let key = geometry_key(4, &a).expect("a key");
+        assert_eq!(geometry_key(4, &a.clone()), Some(key));
+        assert_eq!(geometry_key(4, &quad(0.0, false)), Some(key), "made again, the same");
+        assert_ne!(geometry_key(5, &a), Some(key));
+        assert_ne!(geometry_key(4, &quad(0.0, true)), Some(key));
+        assert_ne!(geometry_key(4, &quad(1.0, false)), Some(key));
+        let mut tangents = a.clone();
+        tangents.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+        assert_ne!(geometry_key(4, &tangents), Some(key));
+        let mut usage = a.clone();
+        usage.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        assert_ne!(geometry_key(4, &usage), Some(key));
     }
 
     fn object(block: usize, name: &str, parent: Option<usize>, is_node: bool, children: &[usize], x: f32) -> SceneObject {
