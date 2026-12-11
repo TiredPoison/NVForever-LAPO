@@ -907,6 +907,25 @@ impl TextureCache {
         drop.len()
     }
 
+    /// After [`Self::release`] (with the same `idle`): drop the longest unused textures
+    /// while the unused ones hold more than `bound` bytes, none unused for less than
+    /// `min_age` seconds ([`TextureByteBound`](crate::release::TextureByteBound)); the
+    /// number dropped and their bytes. An entry's bytes are its image's
+    /// ([`image_bytes`](crate::release::image_bytes)); one not in `images` counts none.
+    pub fn release_over_bytes(&mut self, idle: &mut crate::release::Unused<(String, TextureUsage, bool)>, images: &Assets<Image>, now: f64, bound: u64, min_age: f64) -> (usize, u64) {
+        let (map, clamped) = (&self.map, &self.clamped);
+        let bytes = |(p, usage, clamp): &(String, TextureUsage, bool)| {
+            let h = (if *clamp { clamped } else { map }).get(&(p.clone(), *usage));
+            h.and_then(|e| e.as_ref()).and_then(|(h, _)| images.get(h.id())).map_or(0, crate::release::image_bytes)
+        };
+        let drop = idle.over_bytes(now, bound, min_age, bytes);
+        for ((p, usage, clamp), _) in &drop {
+            (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
+        }
+        self.generation += u64::from(!drop.is_empty());
+        (drop.len(), drop.iter().map(|(_, b)| b).sum())
+    }
+
     /// Put the images worker threads decoded into the image store and the cache (a texture
     /// the main thread loaded meanwhile keeps its own; the worker's copy stays for the
     /// materials made with it); the number put in. `now`: real seconds.

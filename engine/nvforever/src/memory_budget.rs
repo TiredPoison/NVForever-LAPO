@@ -72,6 +72,13 @@
 //! no reading of this process's use (no extension and no amdgpu fdinfo, an integrated GPU),
 //! nothing changes.
 //!
+//! **A byte bound on unused textures** [design]: with a GPU budget known
+//! (read, or the test aid's), the start sets `nvf_assets::release::TextureByteBound` to
+//! [`TEXTURE_IDLE_SHARE`] of it ([`texture_bound_for`]); the release sweep then lets the
+//! longest unused textures go while the unused ones hold more, none unused for less than a
+//! few seconds. With no budget figure there is no bound and the sweep is as before. The
+//! start-up line says which.
+//!
 //! **Giving memory back** [design, #2754: an 8 GB RTX 4060 at 2560x1440 with 4096 shadow
 //! maps held 7,037 MB of a 6,844 MB budget and stalled 1-2 s at a time; #3349: a GTX 1080
 //! at 3840x2160 with 8x multisampling went past its budget and lost the device]. The caches
@@ -151,6 +158,12 @@ pub const SHED_WAIT_SECS: f64 = 10.0;
 /// it there is room and nothing changes. Below the 85 % that presses the caches, so the
 /// trim comes before the pressure, behind the loading screen].
 pub const TRAVEL_TRIM_SHARE: f64 = 0.5;
+/// The share of the GPU budget the texture cache's unused images may hold before the sweep
+/// lets the longest unused go (module notes, `nvf_assets::release::TextureByteBound`)
+/// [design: a quarter of the budget left to textures nothing draws leaves the rest for
+/// what is drawn, the view targets and the allocator's empty blocks (#898); the bound
+/// lets nothing go younger than `BYTE_BOUND_MIN_AGE_SECS`].
+pub const TEXTURE_IDLE_SHARE: f64 = 0.25;
 
 /// A step that gives GPU memory back (module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +348,14 @@ pub fn limits_for(ram_mb: Option<u64>, vram_mb: Option<u64>) -> KeepLimits {
     let s = share(ram_mb, FULL_RAM_MB).min(share(vram_mb, FULL_VRAM_MB));
     let full = KeepLimits::default();
     KeepLimits { secs: (full.secs * s).round().max(MIN_LIMITS.secs), max: ((full.max as f64 * s).round() as usize).max(MIN_LIMITS.max) }
+}
+
+/// The byte bound on the texture cache's unused images for a GPU budget of `vram_mb` (the
+/// test aid's cap applied): [`TEXTURE_IDLE_SHARE`] of it. No budget known (none read, an
+/// integrated GPU), or a budget of 0: no bound, the sweep as before.
+pub fn texture_bound_for(vram_mb: Option<u64>) -> nvf_assets::release::TextureByteBound {
+    let bytes = vram_mb.filter(|&mb| mb > 0).map(|mb| (mb as f64 * TEXTURE_IDLE_SHARE * MB as f64) as u64);
+    nvf_assets::release::TextureByteBound(bytes)
 }
 
 /// Whether the caches are pressed now, from each budget's share used with its
@@ -686,7 +707,9 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         (_, Some(mb)) => format!("GPU budget {mb} MB ({source})"),
         (_, None) => format!("GPU budget {source}"),
     };
-    info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache", base.secs, base.max);
+    let bound = texture_bound_for(vram_mb);
+    let bound_text = bound.0.map_or("no byte bound on unused textures".to_string(), |b| format!("unused textures at most {} MB", b / MB));
+    info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache; {bound_text}", base.secs, base.max);
     if let Ok(v) = &vram {
         if let Some(detail) = &v.detail {
             info!("memory budget: {detail}");
@@ -705,6 +728,7 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
     let ram_in_use = ram.map(|r| ram_share(r, aid_ram));
     *budget = MemoryBudget { vram_mb, vram_use_mb, ram_share: ram_in_use, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), ..default() };
     commands.insert_resource(base);
+    commands.insert_resource(bound);
 }
 
 /// Every 2 s: this process's use of the GPU budget (both read again: other programs change
@@ -969,6 +993,18 @@ mod tests {
         assert!(!trim.busy(), "no reading: nothing asked");
         ask_travel_trim(Some(&MemoryBudget { vram_use_mb: Some((4000, 6000)), ..default() }), Some(&mut trim));
         assert!(trim.busy(), "tight: a trim asked");
+    }
+
+    /// T2.1: the byte bound on unused textures is a quarter of a known GPU budget, and
+    /// none without one.
+    #[test]
+    fn the_texture_byte_bound_follows_a_known_gpu_budget_only() {
+        use nvf_assets::release::TextureByteBound;
+        assert_eq!(texture_bound_for(None), TextureByteBound(None), "no budget: no bound");
+        assert_eq!(texture_bound_for(Some(0)), TextureByteBound(None));
+        assert_eq!(texture_bound_for(Some(8 * 1024)), TextureByteBound(Some(2 * 1024 * MB)));
+        assert_eq!(texture_bound_for(Some(512)), TextureByteBound(Some(128 * MB)), "the test aid's 512 MB cap");
+        assert_eq!(TextureByteBound::default(), TextureByteBound(None), "off unless the budget sets it");
     }
 
     /// macOS: the machine's RAM reads, and what is free is part of the total.

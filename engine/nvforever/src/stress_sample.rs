@@ -12,7 +12,9 @@
 //! <ms> ms, mesh alloc worst <ms> ms, meshes written <n>, meshes freed <n>, slabs made <n>,
 //! slab mb <MB>, slab mb copied <MB>, startup frames <n>, hidden frames <n>, phase changes
 //! <n>, reads <n>, read mb <MB>, read ms <ms>, read queued ms <ms>, window <ms> ms[, ledger
-//! textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>], at <place>`n//! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
+//! textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>, ledger bound released
+//! <n>, ledger bound released mb <MB>], at <place>`
+//! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
 //! #3057; the reads are the process's disk reads over the same window, `fnv_vfs::ReadStats`'s
 //! four counters, #2407; the `ledger` fields are the engine's own count of the texture
 //! cache's GPU bytes, `nvf_assets::release::GpuLedger`, where the release sweep runs)
@@ -689,12 +691,21 @@ fn gpu_memory(device: &bevy::render::renderer::RenderDevice) -> String {
 }
 
 /// The GPU ledger as sample fields (`, ledger textures mb <MB>, ledger textures idle mb
-/// <MB>, ledger textures <n>`), before the place: the texture cache's bytes all told, those
-/// only the cache holds, and its images (`nvf_assets::release::GpuLedger`). Unlike `gpu
-/// allocated` it falls when the cache lets textures go.
+/// <MB>, ledger textures <n>, ledger bound released <n>, ledger bound released mb <MB>`),
+/// before the place: the texture cache's bytes all told, those only the cache holds, its
+/// images, and the textures the byte bound let go since the start and their bytes
+/// (`nvf_assets::release::GpuLedger`, `TextureByteBound`). Unlike `gpu allocated` it falls
+/// when the cache lets textures go.
 fn ledger_fields(l: &nvf_assets::release::GpuLedger) -> String {
     const MB: f64 = 1024.0 * 1024.0;
-    format!(", ledger textures mb {:.1}, ledger textures idle mb {:.1}, ledger textures {}", l.texture_bytes() as f64 / MB, l.textures_idle as f64 / MB, l.texture_count)
+    format!(
+        ", ledger textures mb {:.1}, ledger textures idle mb {:.1}, ledger textures {}, ledger bound released {}, ledger bound released mb {:.1}",
+        l.texture_bytes() as f64 / MB,
+        l.textures_idle as f64 / MB,
+        l.texture_count,
+        l.bound_released,
+        l.bound_released_bytes as f64 / MB
+    )
 }
 
 fn report(mut exit: MessageReader<AppExit>, s: Res<Samples>) {
