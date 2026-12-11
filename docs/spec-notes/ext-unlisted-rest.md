@@ -433,8 +433,17 @@ trait overrides read back by `GetWaterTrait`.
 - **GetCameraMovement** `GetCameraMovement fZ fY`: returns integer `0` (not `string_var`)
   and writes two float out-variables `(0.0, 0.0)` at rest [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only `PrintToConsole` probes; zero writes to game install or Saves); zero DLL, PDB, or third-party source consulted, JIP LN 57.30,
   probe `w6d4_14_get_camera_movement_outvars` (`tools/capture/nvse/catalogs/wave6d4_camera_movement.json`):
-  `PROBE|w6d4_14_get_camera_movement_outvars|r=0|z=0.0000,y=0.0000`]. Live moving-camera
-  per-frame deltas are not yet wired from the renderer, so NVForever writes `(0.0, 0.0)` [design].
+  `PROBE|w6d4_14_get_camera_movement_outvars|r=0|z=0.0000,y=0.0000`]. While the player's
+  look input (mouse, right stick) turns the view, NVForever writes that input's turn in
+  the engine's last frame: the first variable the turn about Z (growing to the right), the
+  second the turn about X (growing looking down), in radians; a script's own SetAngle is
+  not in it [hypothesis: no capture of a moving camera yet. The order and the signs are
+  read from a recoil mod's script, which adds the first value up against its horizontal
+  recoil and the second against its vertical one, and takes a turn of the recoil's own
+  sign as the player "following" it; the unit from its thresholds, 0.008 and 0.011 summed
+  over one shot, about half a degree as radians]. Always `(0.0, 0.0)`, that script never
+  saw the player turn with the recoil and brought the view back to where the shooting
+  began: firing while turning right, the view was pulled left.
 
 - **GetWorldMapPosMults** `ref.GetWorldMapPosMults fX fY`: returns `0` and writes the
   reference's normalized world-map coordinates `(u, v)` into the two float out-variables
