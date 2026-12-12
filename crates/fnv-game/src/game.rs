@@ -2475,6 +2475,10 @@ pub struct Game<'a> {
     /// The script profiler, when `NVF_SCRIPT_PROFILE` asks for it
     /// (`crate::script_profile`). Not saved.
     pub(crate) script_profile: Option<crate::script_profile::Shared>,
+    /// With the profiler on: the profile's name for each unit CompileScript (or
+    /// EvaluateString) made, by the unit's address, so each file is a row of its own;
+    /// they all share one unit key ("CompileScript|SCPT 0x00000000 unit 0").
+    pub(crate) compiled_profile_keys: std::collections::HashMap<usize, std::sync::Arc<str>>,
     /// The perks' choice list open for an activation (`crate::activate_choices`). Not
     /// saved.
     pub activate_menu: Option<crate::activate_choices::ActivateMenu>,
@@ -3819,6 +3823,7 @@ impl<'a> Game<'a> {
             start_depth: 0,
             start_times: None,
             script_profile: crate::script_profile::ScriptProfile::from_env(),
+            compiled_profile_keys: std::collections::HashMap::new(),
             activate_menu: None,
             perk_acts: Vec::new(),
             story_guards: Default::default(),
@@ -5263,6 +5268,9 @@ impl<'a> Game<'a> {
         self.next_compiled = id + 1;
         self.compiled_slots.insert(id, self.compiled_files.len());
         self.compiled_files.push(unit);
+        if self.script_profile.is_some() {
+            self.compiled_profile_keys.insert(std::ptr::from_ref(unit) as usize, std::sync::Arc::from(format!("{what} ({id:08X})")));
+        }
         self.compiled_origins.set(id, crate::jip_provenance::CompiledOrigin::Dynamic);
         Some(id)
     }
@@ -10516,7 +10524,10 @@ impl<'g, 'a> Exec<'g, 'a> {
         if let Some(p) = self.game.script_profile.clone() {
             let form = self.current_script();
             let unit: &'a Compiled = self.unit;
-            let (data, key, steps) = (self.game.data, unit.shared_key(), self.game.run_steps);
+            let (data, steps) = (self.game.data, self.game.run_steps);
+            // A CompileScript file is a row of its own (`Game::compiled_profile_keys`).
+            let own = self.game.compiled_profile_keys.get(&(std::ptr::from_ref(unit) as usize)).cloned();
+            let key = own.as_ref().unwrap_or_else(|| unit.shared_key());
             crate::script_profile::lock(&p).enter_run(
                 key,
                 || match form {
