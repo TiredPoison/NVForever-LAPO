@@ -169,6 +169,7 @@ mod softlock;
 mod spawn_placeholders;
 mod source_metadata;
 mod spell_alch_mgef_overrides;
+mod script_profile;
 mod step_budget;
 mod sup1;
 mod sup4;
