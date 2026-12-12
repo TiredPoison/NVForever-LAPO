@@ -145,7 +145,7 @@ impl Game<'_> {
             candidates.retain(|a| self.extra.get(a).is_some_and(|e| follows(*a, e)));
             candidates
         } else {
-            self.extra.iter().filter(|(actor, e)| follows(**actor, *e)).map(|(actor, _)| *actor).collect()
+            self.extra.iter().filter(|(actor, e)| follows(**actor, e)).map(|(actor, _)| *actor).collect()
         };
         out.sort_unstable();
         out.dedup();
