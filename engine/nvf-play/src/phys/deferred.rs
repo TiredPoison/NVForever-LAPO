@@ -29,7 +29,8 @@
 //!   atomic load on each way into the world.
 //!
 //! A panic in the step on its thread is caught there and raised again by the first reader,
-//! so it ends the game as a panic in place would.
+//! so it ends the game as a panic in place would; every later way in panics too, so no
+//! reader gets the half-stepped world.
 
 use bevy::prelude::*;
 use fnv_phys::PhysWorld;
@@ -65,6 +66,9 @@ struct State {
     busy: bool,
     /// A panic in the step, for the first reader to raise again.
     panic: Option<Box<dyn Any + Send>>,
+    /// The step panicked: the world may be half stepped, so it is never handed out again
+    /// (every later way in panics too, `pending` stays set to send them here).
+    poisoned: bool,
     /// When the step was handed off, and what it took on its thread.
     handed: Option<Instant>,
     step_secs: f64,
@@ -160,6 +164,7 @@ fn step_thread() -> Option<&'static Mutex<Sender<Job>>> {
                     s.step_secs = began.elapsed().as_secs_f64();
                     if let Err(p) = result {
                         s.panic = Some(p);
+                        s.poisoned = true;
                     }
                     drop(s);
                     job.gate.done.notify_all();
@@ -225,17 +230,23 @@ impl DeferredWorld {
                 s = self.gate.done.wait(s).unwrap_or_else(PoisonError::into_inner);
             }
         }
+        if s.poisoned {
+            // The step panicked: the first reader raises its panic, every later one panics
+            // as well; `pending` stays set, so nobody gets the half-stepped world.
+            let panic = s.panic.take();
+            drop(s);
+            match panic {
+                Some(p) => std::panic::resume_unwind(p),
+                None => panic!("physics: the step off the chain panicked; the world is not used after it"),
+            }
+        }
         // Another reader may have waited for this step while this one took the lock.
         if !self.gate.pending.load(Ordering::Acquire) {
             return;
         }
-        let panic = s.panic.take();
         let (handed, step_secs) = (s.handed.take(), s.step_secs);
         self.gate.pending.store(false, Ordering::Release);
         drop(s);
-        if let Some(p) = panic {
-            std::panic::resume_unwind(p);
-        }
         *self.gate.last_step.lock().unwrap_or_else(PoisonError::into_inner) = Some(step_secs);
         let mut st = self.gate.stats.lock().unwrap_or_else(PoisonError::into_inner);
         st.steps += 1;
