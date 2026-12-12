@@ -3439,6 +3439,8 @@ pub const MAX_UDF_DEPTH: usize = 30;
 /// The ends of [`Game::run_function`]'s errors for a function that cannot run at all.
 const NOT_A_FUNCTION: &str = " is not a function script";
 const NO_FUNCTION_BLOCK: &str = " has no Function block";
+/// [`Game::main_loop_callable`]'s refusal of a null callable (form 0, or a number below 1).
+pub(crate) const ZERO_CALLABLE: &str = "zero callable token";
 
 /// Internal callable regions. Loaded records can also occupy these numbers: allocation
 /// skips them and dispatch uses actual ownership (callable-identity.md).
@@ -5347,6 +5349,12 @@ impl<'a> Game<'a> {
         self.emit(EventKind::ScriptError { unit, error });
     }
 
+    /// Whether `error` from `site` is reported for the first time; later calls say no.
+    /// Shares the once-per-kind set of [`Game::handler_failed_with_registrar`].
+    pub(crate) fn first_report(&mut self, site: String, error: &str) -> bool {
+        self.unusable_reported.insert((site, error.to_string()))
+    }
+
     /// The function a handler or callback runs, as its errors name it (#6809): a
     /// function script's unit key (`Mod.esp|SCPT 0x01001234`), the script a lambda was
     /// made in, a code mod's function, or the number of a handle that is no function.
@@ -5386,7 +5394,7 @@ impl<'a> Game<'a> {
             _ => return Err("non-callable token"),
         };
         if id == 0 {
-            return Err("zero callable token");
+            return Err(ZERO_CALLABLE);
         }
         if let Some(&index) = self.lambda_slots.get(&id) {
             let lambda = &self.lambdas[index];

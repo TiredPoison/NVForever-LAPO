@@ -10,7 +10,7 @@
 //!   `CompileScript` handles, array filters, and dynamic `0xFF` ref filters;
 //!   jip-events.md §1].
 
-use crate::game::{Game, RunCtx};
+use crate::game::{Game, RunCtx, ZERO_CALLABLE};
 use fnv_script::vm::{Value, XVal};
 use fnv_sim::FormId;
 use std::sync::Arc;
@@ -387,9 +387,22 @@ impl Game<'_> {
                 Err(reason) => {
                     let receiver = on.map_or_else(|| "none".into(), |r| format!("0x{:08X}", r.0));
                     let callable = diagnostic_value(&func);
+                    let error = format!("cannot register {reason} {callable}");
+                    // A mod script that registers a null callable does so each time it
+                    // runs (on every hover, every frame): nothing is registered and the
+                    // script goes on [hypothesis: the original ignores a null callable
+                    // without a message]; the refusal is reported once per registering
+                    // script, not each run (docs/spec-notes/jip-registration-provenance.md).
+                    if reason == ZERO_CALLABLE {
+                        if let Some(site) = registrar.as_deref().and_then(Registrar::site) {
+                            if !self.first_report(site, &error) {
+                                return;
+                            }
+                        }
+                    }
                     self.handler_failed_with_registrar(
                         "JIP main-loop callback".into(),
-                        format!("cannot register {reason} {callable}"),
+                        error,
                         || Some(format!("registration=0 callable={callable} receiver={receiver} delay={} flags={flags}", delay.max(1))),
                         registrar.as_deref(),
                     );
