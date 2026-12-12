@@ -602,6 +602,7 @@ mod shared_table_tests {
         ("god-mode", "Debug"),
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
+        ("phys-step-off-chain", "Debug"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -885,7 +886,7 @@ mod shared_table_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d", "phys-step-off-chain"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         // These registry rows cover the flashlight and the optional list setting.
         let mut tweaks = vec!["[Flashlight]"];
@@ -1302,7 +1303,7 @@ mod android_profile_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d", "phys-step-off-chain"]);
         // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
         let mut tweaks = vec!["[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);

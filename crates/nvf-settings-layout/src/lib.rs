@@ -1128,7 +1128,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-region-borders-message-only",
         ],
     ),
-    section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]),
+    section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d", "phys-step-off-chain"]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
