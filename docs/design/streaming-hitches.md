@@ -856,8 +856,12 @@ kept about 3,990 at the end; mean 17.5 ms against 17.2, 1 % low 43.7 ms against 
 one 432 ms frame, actors drawn 1.4 s against 0.8 s. Still not measured on an idle
 machine, or with a real 2 GB card, which pages rather than pressing.
 
-Texture streaming, a first version behind the test aid `NVF_TEXTURE_STREAMING=1` (nvforever
-`texture_streaming.rs`; off by default, no settings row) [design]: a texture a world model
+Texture streaming, a first version (nvforever `texture_streaming.rs`) [design]: to try it,
+turn on the Graphics row Texture streaming (Detail and Distance, after Texture size; off by
+default) and start again, as for Texture size, or set the test aid `NVF_TEXTURE_STREAMING`
+for a run (`1` on, `0` off), which wins over the row; the start's line `texture streaming:
+on (...)` or `off (...)` says which decided. A benchmark never reads the row, and it stays
+off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. What it does: a texture a world model
 asks for first loads two levels blurrier than the Texture size setting allows (at most down
 to its last three levels), a sixteenth of the memory; every round of the drawn NIF shapes
 gives each of its textures the level its object's size on screen calls for (two texels of

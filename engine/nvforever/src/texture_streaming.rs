@@ -1,6 +1,7 @@
-//! Texture streaming (test aid `NVF_TEXTURE_STREAMING=1`; nothing without it): world textures
-//! load a little blurrier than the Texture size setting allows and are reloaded sharper where
-//! the player sees them big, so the video memory goes to what is on screen.
+//! Texture streaming, the Graphics row Texture streaming (off by default; nothing while off):
+//! world textures load a little blurrier than the Texture size setting allows and are
+//! reloaded sharper where the player sees them big, so the video memory goes to what is on
+//! screen.
 //!
 //! **Start low.** With streaming on, a texture a world model asks for (nvf-assets `model.rs`
 //! holds a `stream_scope` while it prepares one) first loads at file level
@@ -45,9 +46,14 @@
 //! A debug line every [`DEBUG_EVERY_SECS`] and a summary at exit (`texture streaming: N
 //! promoted, M demoted, ...`) say what it did.
 //!
-//! **Trying it:** `NVF_TEXTURE_STREAMING=1` for a run (read once at the start, as
-//! `NVF_TEXTURE_SIZE`; no settings row yet). It stays off while `NVF_PLAY_TEST_TEXTURE_SWAP`
-//! is set: both take the cache's finished reloads.
+//! **The run's state is fixed at the start** ([`wanted`]), as the Texture size row's: the test
+//! aid `NVF_TEXTURE_STREAMING` (`1` on, `0` off) when set, else the row's saved value in
+//! `NVForever.ini` (only for a `--play` run), else off. Textures start low as they load and
+//! the cache keeps them, so the row keeps the next start's choice ([`TextureStreamingRow`]).
+//! The start's info line says which decided. It stays off while `NVF_PLAY_TEST_TEXTURE_SWAP`
+//! is set: both take the cache's finished reloads. [design: a benchmark never reads the row
+//! (settings.rs `BENCHMARK_ABSENT`): it measures fixed settings, and streaming changes what
+//! is loaded while it measures; the test aid still works there]
 
 use crate::memory_budget::MemoryBudget;
 use bevy::camera::primitives::Aabb;
@@ -60,8 +66,18 @@ use nvf_assets::texture::{StreamedTexture, TextureCache, TextureUsage};
 use nvf_assets::NifMaterial;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::OnceLock;
 
-/// The test aid that turns streaming on for a run (`1`).
+/// The settings key of the Texture streaming row.
+pub const KEY: &str = "texture-streaming";
+
+/// The row's label.
+pub const LABEL: &str = "Texture streaming";
+
+/// The row's note (at most 200 characters, settings-page.md §0 rule 7).
+pub const NOTE: &str = "On: world textures load small and sharpen as you get close, which lowers video memory use. Textures may be seen sharpening. Takes effect at the next start.";
+
+/// The test aid that overrides the saved row for a run (`1` on, `0` off).
 pub const ENV: &str = "NVF_TEXTURE_STREAMING";
 
 /// The texture swap test aid, which takes the same finished reloads (texture_swap_aid.rs).
@@ -106,9 +122,82 @@ pub const DEBUG_EVERY_SECS: f64 = 10.0;
 /// The fewest levels a reloaded texture keeps (as nvf-assets texture.rs `RELOAD_MIN_LEVELS`).
 const MIN_LEVELS: u32 = 3;
 
-/// Whether the test aid's value turns streaming on (`1`, `on`, `true`, any case).
-pub fn enabled_by(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+/// The test aid's value: on (`1`, `on`, `true`, any case), off (`0`, `off`, `false`), `None`
+/// for anything else, which leaves the row's.
+pub fn aid_value(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// What decided the run's state (the start's info line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The row's saved value, or its default (off).
+    Setting,
+    /// The test aid [`ENV`].
+    TestAid,
+}
+
+impl Source {
+    /// The start's words for it, the state being `on`.
+    fn describe(self, on: bool) -> String {
+        match self {
+            Source::Setting => "setting".to_string(),
+            Source::TestAid => format!("test aid {ENV}={}", u8::from(on)),
+        }
+    }
+}
+
+/// The run's state (module notes), decided once.
+static RUN: OnceLock<(bool, Source)> = OnceLock::new();
+
+/// [`wanted`]'s rule: the test aid's value first, then the saved row, then off.
+fn decide(aid: Option<&str>, stored: Option<bool>) -> (bool, Source) {
+    match aid.and_then(aid_value) {
+        Some(on) => (on, Source::TestAid),
+        None => (stored.unwrap_or(false), Source::Setting),
+    }
+}
+
+/// Whether this run streams textures, and what decided it: the test aid when set, else the
+/// saved row (only for a `--play` run, `read_ini`, as for Occlusion culling), else off.
+/// Decided at the first call.
+pub fn wanted(read_ini: bool) -> (bool, Source) {
+    *RUN.get_or_init(|| {
+        let stored = if read_ini { crate::settings::stored_at_start(KEY).and_then(|v| nvf_play::settings::parse_switch(&v)) } else { None };
+        decide(std::env::var(ENV).ok().as_deref(), stored)
+    })
+}
+
+/// The row's value: the next start's choice (module notes).
+#[derive(Resource, Default)]
+pub struct TextureStreamingRow(pub bool);
+
+/// Registers the Texture streaming row (Graphics › Detail and Distance; nvf-settings-layout
+/// places it after Texture size). [design: an On/Off switch, as Occlusion culling, the other
+/// row of that category read once at the start; the launcher keeps it as `1` or `0`] Its value
+/// before the INI is read is the default (off, or the test aid's): what Defaults puts back.
+/// The INI's saved value replaces it at PostStartup.
+pub fn add_row(app: &mut App, group: &'static str) {
+    app.insert_resource(TextureStreamingRow(decide(std::env::var(ENV).ok().as_deref(), None).0));
+    nvf_play::settings::add_setting(
+        app,
+        nvf_play::settings::Setting {
+            key: KEY,
+            group,
+            label: LABEL,
+            note: NOTE,
+            switches: "",
+            get: |w| w.resource::<TextureStreamingRow>().0,
+            set: |w, on| w.resource_mut::<TextureStreamingRow>().0 = on,
+            slider: None,
+        },
+    );
+    // Read once at the start ([`wanted`]): the row keeps the next start's choice.
+    nvf_play::settings::set_applies_at_start(app, KEY);
 }
 
 /// The size on screen, in pixels, of a bounding sphere of `radius` whose centre is `distance`
@@ -429,27 +518,34 @@ pub struct Streaming {
     last_debug: f64,
 }
 
-pub struct TextureStreamingPlugin;
+/// The plugin; `read_ini`: a `--play` run, whose saved row counts ([`wanted`]).
+pub struct TextureStreamingPlugin {
+    pub read_ini: bool,
+}
 
 impl Plugin for TextureStreamingPlugin {
     fn build(&self, app: &mut App) {
-        let Ok(v) = std::env::var(ENV) else { return };
-        if !enabled_by(&v) {
-            if v.trim() != "0" {
-                warn!("{ENV}={v}: expected 1 to turn texture streaming on; it stays off");
+        if let Ok(v) = std::env::var(ENV) {
+            if aid_value(&v).is_none() {
+                warn!("{ENV}={v}: expected 1 (on) or 0 (off); the Texture streaming setting decides");
             }
+        }
+        let (on, source) = wanted(self.read_ini);
+        let from = source.describe(on);
+        if !on {
+            app.add_systems(Startup, move || info!("texture streaming: off ({from})"));
             return;
         }
         if std::env::var(SWAP_AID_ENV).is_ok() {
-            warn!("{ENV}=1 with {SWAP_AID_ENV} set: both take the cache's finished reloads; texture streaming stays off");
+            warn!("texture streaming on ({from}) with {SWAP_AID_ENV} set: both take the cache's finished reloads; texture streaming stays off");
             return;
         }
         // Before any texture loads (systems run after the plugins are built).
         nvf_assets::texture::set_streaming(true);
         app.init_resource::<Streaming>()
-            .add_systems(Startup, || {
+            .add_systems(Startup, move || {
                 info!(
-                    "texture streaming: on ({ENV}=1): world textures first load at file level min(floor + {}, levels - 3), the floor being the Texture size setting's, and reload sharper where seen big",
+                    "texture streaming: on ({from}): world textures first load at file level min(floor + {}, levels - 3), the floor being the Texture size setting's, and reload sharper where seen big",
                     nvf_assets::texture::STREAM_START_EXTRA_LEVELS
                 );
             })
@@ -768,8 +864,55 @@ mod tests {
     }
 
     #[test]
-    fn the_test_aid_takes_one_to_turn_it_on() {
-        assert!(enabled_by("1") && enabled_by(" on ") && enabled_by("TRUE"));
-        assert!(!enabled_by("0") && !enabled_by("") && !enabled_by("yes please"));
+    fn the_test_aid_takes_one_for_on_and_zero_for_off() {
+        assert_eq!([aid_value("1"), aid_value(" on "), aid_value("TRUE")], [Some(true); 3]);
+        assert_eq!([aid_value("0"), aid_value("off"), aid_value(" False ")], [Some(false); 3]);
+        assert_eq!([aid_value(""), aid_value("yes please"), aid_value("2")], [None; 3]);
+    }
+
+    #[test]
+    fn the_test_aid_wins_over_the_row_and_the_row_decides_without_it() {
+        use Source::{Setting, TestAid};
+        // (aid, saved row) -> (on, what decided).
+        let cases = [
+            (None, Some(false), (false, Setting)),
+            (None, Some(true), (true, Setting)),
+            (Some("0"), Some(false), (false, TestAid)),
+            (Some("0"), Some(true), (false, TestAid)),
+            (Some("1"), Some(false), (true, TestAid)),
+            (Some("1"), Some(true), (true, TestAid)),
+        ];
+        for (aid, stored, expected) in cases {
+            assert_eq!(decide(aid, stored), expected, "aid {aid:?}, row {stored:?}");
+        }
+        assert_eq!(decide(None, None), (false, Setting), "off by default");
+        assert_eq!(decide(Some("1"), None), (true, TestAid));
+        assert_eq!(decide(Some("maybe"), Some(true)), (true, Setting), "an aid value other than 1 or 0 leaves the row's");
+    }
+
+    #[test]
+    fn the_start_line_says_what_decided() {
+        assert_eq!(Source::Setting.describe(true), "setting");
+        assert_eq!(Source::TestAid.describe(true), "test aid NVF_TEXTURE_STREAMING=1");
+        assert_eq!(Source::TestAid.describe(false), "test aid NVF_TEXTURE_STREAMING=0");
+    }
+
+    #[test]
+    fn the_note_fits_and_says_when_it_applies() {
+        assert!(NOTE.chars().count() <= 200, "{} characters", NOTE.chars().count());
+        assert!(NOTE.ends_with("Takes effect at the next start."), "worded as the Texture size row's");
+        assert!(nvf_play::settings::note_says_next_start(NOTE));
+    }
+
+    #[test]
+    fn the_row_keeps_the_next_starts_choice() {
+        let mut app = App::new();
+        add_row(&mut app, "Graphics");
+        let settings = app.world().resource::<nvf_play::settings::Settings>();
+        let row = settings.list().iter().find(|s| s.key == KEY).copied().expect("registered");
+        assert_eq!((row.label, row.note), (LABEL, NOTE));
+        assert!(settings.applies_at_start(KEY));
+        (row.set)(app.world_mut(), true);
+        assert!(app.world().resource::<TextureStreamingRow>().0);
     }
 }
