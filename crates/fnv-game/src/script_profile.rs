@@ -31,6 +31,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A problem's kind, script and message.
+type IssueKey = (IssueKind, Arc<str>, String);
+
 /// The environment switch (`1`, or a path for the JSON report).
 pub const ENV: &str = "NVF_SCRIPT_PROFILE";
 /// Seconds between reports.
@@ -152,7 +155,7 @@ pub struct ScriptProfile {
     frames: Frames,
     session_frames: Frames,
     /// Problems by kind, script and message.
-    issues: HashMap<(IssueKind, Arc<str>, String), u64>,
+    issues: HashMap<IssueKey, u64>,
     issues_dropped: u64,
     /// Exits with nothing open, or entries left open at a frame's mark (a run that
     /// unwound); counted, never trusted.
@@ -416,7 +419,7 @@ impl ScriptProfile {
             out.push(format!("script profile: scripts run more than {MANY_RUNS:.0} times a frame:"));
             out.extend(many.iter().take(TOP).map(|r| format!("script profile:   {}", row(&r.window, &r.name, true))));
         }
-        let mut issues: Vec<(&(IssueKind, Arc<str>, String), &u64)> = self.issues.iter().collect();
+        let mut issues: Vec<(&IssueKey, &u64)> = self.issues.iter().collect();
         issues.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         if !issues.is_empty() {
             out.push(format!("script profile: problems ({} kinds{}):", issues.len(), if self.issues_dropped > 0 { format!(", {} more not kept", self.issues_dropped) } else { String::new() }));
