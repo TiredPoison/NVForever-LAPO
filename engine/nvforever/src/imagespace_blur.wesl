@@ -36,12 +36,8 @@ struct Grade {
     // Photo mode's lens blur (bokeh.rs): the aperture (0: off), the focus (game units),
     // the largest disc (a part of the screen height).
     bokeh: vec4<f32>,
-    // The area's look (imagespace.wesl), not read here.
-    look_scene: vec4<f32>,
-    look_tone: vec4<f32>,
-    look_dark: vec4<f32>,
-    look_light: vec4<f32>,
-    look_misc: vec4<f32>,
+    // Code Mods' post-process overrides (imagespace.wesl), not read here.
+    codemod: vec4<f32>,
     // The part of the depth texture the main passes drew into (x, y): 1, or the
     // upscaler's render size over the picture's (imagespace.rs `depth_part`).
     depth_part: vec4<f32>,

@@ -2480,6 +2480,32 @@ fn player_heading_writes_record_pending_z_and_drain() {
     assert_eq!(g.take_player_heading(), None);
 }
 
+/// #6249: a `Disable 1` hold of a reference whose cell is not loaded ends when its cell
+/// loads, before its OnLoad could read GetDisabled 0 (the Bison Steve elevator's far
+/// destroy trigger); a reference in a cell already loaded keeps its hold.
+#[test]
+fn a_fade_out_hold_ends_when_its_cell_loads() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (disable, get_disabled) = (0x1022, 0x1023);
+    let acti = FormId(ACTI_REF);
+    // Loaded: the hold stands through another cell's load.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "held while its cell stays loaded");
+    assert!(g.script_looks.fading_out.contains_key(&acti));
+    call(&mut g, 0x1021, Some(ACTI_REF), &[n(0.0)]);
+    // Not loaded: GetDisabled 0 until the cell loads, then 1 at once, no frame passing.
+    g.set_loaded(Default::default());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "the hold starts as before");
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 1.0, "disabled as its cell loads");
+    assert!(g.script_looks.fading_out.is_empty());
+    assert!(g.script_looks.disabled_after_fade.contains(&acti));
+}
+
 /// MoveToMarkerWithFade: the reference stays while it fades out, then moves and fades in;
 /// a save during the wait moves it on load.
 #[test]

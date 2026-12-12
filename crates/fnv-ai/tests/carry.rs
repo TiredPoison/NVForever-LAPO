@@ -1975,6 +1975,65 @@ fn a_patrol_ending_at_furniture_sits_there() {
     assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)));
 }
 
+/// #7147: a patrol that goes round and comes to furniture with no idle time holds there
+/// for `PATROL_FURNITURE_STAY_HOURS` (0.32 game hours, 38.4 s at TimeScale 30) and then
+/// goes on round; it gets on the furniture only when that is the chain's last point
+/// (the Atomic Wrangler's blackjack dealer, observer run o38), and stands at its point
+/// otherwise (the roulette dealer, whose marker is his chain's first point).
+#[test]
+fn a_patrol_going_round_holds_at_furniture_without_idle_time() {
+    let arrivals = |s: &Sim| -> Vec<u32> {
+        s.events(R_LOOP).iter().filter_map(|e| match e {
+            AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+            _ => None,
+        }).collect()
+    };
+    let seats = |s: &Sim| -> Vec<Option<u32>> {
+        s.events(R_LOOP).iter().filter_map(|e| match e {
+            AiEvent::Furniture { furniture } => Some(furniture.map(|f| f.0)),
+            _ => None,
+        }).collect()
+    };
+    let actor = FormId(R_LOOP);
+    // (the chain cut to L1 -> L2, repeatable, as the dealers' are; the chair's point;
+    // arrivals after 30 s; after 60 s; the seats taken and left by then). The sentry
+    // starts at the nearest point: L3 on the loop (L1 -> L2 -> L3 -> L1), L2 on the
+    // cut chain. Each chain's last point: L3 on the loop, L2 on the cut chain.
+    let cases = [
+        // The blackjack dealer's case: the chair is the last point. It sits, holds,
+        // goes round and sits again.
+        (true, L2, vec![L2], vec![L2, L1, L2], vec![Some(L2), None, Some(L2)]),
+        (false, L3, vec![L3], vec![L3, L1, L2, L3], vec![Some(L3), None, Some(L3)]),
+        // The roulette dealer's case: the chair is not the last point. It holds there
+        // standing, then goes round.
+        (true, L1, vec![L2, L1], vec![L2, L1, L2, L1], vec![]),
+        (false, L1, vec![L3, L1], vec![L3, L1, L2, L3, L1], vec![]),
+    ];
+    for (cut, chair, at_30, at_60, seated) in cases {
+        let mut f = fixture();
+        f.refs.refs.get_mut(&FormId(chair)).unwrap().base = FormId(CHAIR);
+        if cut {
+            f.refs.refs.get_mut(&FormId(L2)).unwrap().linked = None;
+        }
+        let mut s = sim(&f, &[R_LOOP]);
+        s.run(30.0);
+        assert_eq!(arrivals(&s), at_30, "cut={cut} chair={chair:X}: it holds at the chair's point");
+        assert_eq!(s.ai.agents[&actor].activity, Activity::There, "cut={cut} chair={chair:X}");
+        let wait = s.events(R_LOOP).iter().find_map(|e| match e {
+            AiEvent::PatrolWait { patrol_point, seconds } if patrol_point.0 == chair => Some(*seconds),
+            _ => None,
+        });
+        assert!(wait.is_some_and(|w| (w - 38.4).abs() < 0.01), "cut={cut} chair={chair:X}: {wait:?}");
+        assert!(s.game.extra.get(&actor).is_none_or(|e| !e.package_goal_met), "cut={cut} chair={chair:X}: the patrol is not over");
+        s.run(30.0);
+        assert_eq!(arrivals(&s), at_60, "cut={cut} chair={chair:X}: then it goes round");
+        assert_eq!(seats(&s), seated, "cut={cut} chair={chair:X}");
+        let last = *at_60.last().unwrap();
+        assert_eq!(s.ai.agents[&actor].using, seated.last().copied().flatten().map(FormId), "cut={cut} chair={chair:X}");
+        assert_eq!(last, chair, "cut={cut} chair={chair:X}: back at the chair");
+    }
+}
+
 #[test]
 fn a_patrol_without_allow_falls_takes_only_harmless_authored_drops() {
     use fnv_nav::record::{link_kind, EdgeLink};
@@ -3091,6 +3150,22 @@ fn an_alerted_actor_searches_where_the_alarm_is_and_goes_back_after() {
     assert!(matches!(ev[over + 1], AiEvent::SearchBack { .. }), "{ev:?}");
     assert!(dist(s.feet(R_RADIUS), [350.0, 350.0, 0.0]) <= 150.0);
     assert!(s.ai.agents[&FormId(R_RADIUS)].search.is_none());
+}
+
+#[test]
+fn a_search_spot_off_the_navmesh_is_searched_from_the_nearest_navmesh_point() {
+    // #5126: the midway point lies about 575 units past cell A's navmesh (0-400), beyond
+    // the 512 a search spot first looks within; the actor still walks a search.
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS]);
+    s.run(30.0);
+    alert(&mut s, R_RADIUS, [1600.0, 200.0, 0.0]);
+    s.run(1.0);
+    let to = s.events(R_RADIUS).into_iter().find_map(|e| match e {
+        AiEvent::Search { to, .. } => Some(*to),
+        _ => None,
+    });
+    assert!(to.is_some_and(|t| t[0] <= 401.0 && t[0] >= 300.0), "{to:?}");
 }
 
 #[test]
@@ -7958,4 +8033,169 @@ fn reachable_alert_search_restarts_when_noticed_alarm_stays_active() {
     assert!(looks >= 4, "finished reachable Alert search must restart while noticed alarm stays active; got {looks} looks");
     assert_eq!(s.game.awareness.state(actor), State::Alert);
     assert!(!matches!(s.ai.agents[&actor].search, Some(fnv_ai::alert::Search::Waiting { .. })));
+}
+
+// A target out of reach (docs/design/combat-ai.md §24, #5260). Cell C's navmesh is flat at
+// height 0 from (10000, 10000) to (11000, 11000); `R_SB_NOTHING` stands at (10450, 10450).
+
+/// One update of a fight with the player at `at` (detected), the fighter attacking from
+/// 100 units.
+fn reach_fight(s: &mut Sim, at: [f32; 3], seconds: f64) {
+    for _ in 0..(seconds * 2.0) as usize {
+        s.game.tick();
+        fighting(s, R_SB_NOTHING, at);
+        s.game.awareness.engage.insert(FormId(R_SB_NOTHING), (100.0, 150.0));
+        s.ai.update_moved(&mut s.game, &s.nav, 0.5, &mut OnFoot);
+    }
+}
+
+fn out_of_reach(s: &Sim) -> Option<fnv_game::combat_group::OutOfReach> {
+    s.game.awareness.tactics.out_of_reach.get(&FormId(R_SB_NOTHING)).copied()
+}
+
+fn reach_events(s: &Sim) -> Vec<fnv_ai::alert::ReachWhy> {
+    s.events(R_SB_NOTHING).iter().filter_map(|e| if let AiEvent::OutOfReach { why, .. } = e { Some(*why) } else { None }).collect()
+}
+
+#[test]
+fn a_way_reaches_its_target_within_the_fighters_distance_and_height() {
+    use fnv_ai::alert::{chase_goal, way_reaches, REACH_HEIGHT, REACH_SLACK};
+    // On the same ground: within the distance and its slack.
+    assert!(way_reaches([0.0, 0.0, 0.0], [90.0, 0.0, 0.0], 100.0));
+    assert!(way_reaches([0.0, 0.0, 0.0], [100.0 + REACH_SLACK, 0.0, 0.0], 100.0));
+    assert!(!way_reaches([0.0, 0.0, 0.0], [101.0 + REACH_SLACK, 0.0, 0.0], 100.0));
+    // A target on a roof 400 units above the way's end: no blow reaches it, a gun does.
+    assert!(!way_reaches([0.0, 0.0, 0.0], [0.0, 0.0, 400.0], 100.0));
+    assert!(way_reaches([0.0, 0.0, 0.0], [300.0, 0.0, 400.0], 600.0));
+    // A step up within a blow's height.
+    assert!(way_reaches([0.0, 0.0, 0.0], [30.0, 0.0, REACH_HEIGHT - 50.0], 100.0));
+    // The chase aims 0.9 of the distance short of the target, on the line to it.
+    let g = chase_goal([0.0, 0.0, 0.0], [1000.0, 0.0, 5.0], 100.0);
+    assert!((g[0] - 910.0).abs() < 1e-3 && g[1].abs() < 1e-3 && g[2] == 5.0, "{g:?}");
+    // Nearer than that: at its own feet.
+    let g = chase_goal([0.0, 0.0, 0.0], [50.0, 0.0, 0.0], 100.0);
+    assert!(g[0].abs() < 1e-3, "{g:?}");
+}
+
+/// A way that ended short of a running target's led place is tried to where it stands now
+/// (#7316 review: a gecko chasing a running trooper on open ground was counted out of
+/// reach twice): on the same ground it reaches; on a roof, or off the navmesh, it does not.
+#[test]
+fn a_target_on_the_ground_is_reached_unled_and_one_on_a_roof_is_not() {
+    use fnv_ai::alert::reaches_unled;
+    let f = fixture();
+    let s = sim(&f, &[R_SB_NOTHING]);
+    let params = fnv_nav::PathParams::default();
+    let feet = [10450.0, 10450.0, 0.0];
+    // At the navmesh's edge, where a lead would have put it past the edge.
+    assert!(reaches_unled(&s.nav, C, feet, [10990.0, 10500.0, 0.0], 100.0, &params));
+    // 400 units up (a roof over the navmesh): a blow does not reach; a gun's distance does.
+    assert!(!reaches_unled(&s.nav, C, feet, [10500.0, 10900.0, 400.0], 100.0, &params));
+    assert!(reaches_unled(&s.nav, C, feet, [10500.0, 10900.0, 400.0], 600.0, &params));
+    // Far off the navmesh: no way.
+    assert!(!reaches_unled(&s.nav, C, feet, [20000.0, 20000.0, 0.0], 100.0, &params));
+}
+
+#[test]
+fn an_actor_the_ai_walks_is_out_of_reach_only_with_no_way_to_it() {
+    // Its place in the game 400 units above where it stands (a height a script's MoveTo
+    // left it with; NCR troopers beside a falling player, #7316): the way ends below that
+    // place, and it is still reached. A player there would be out of reach (the roof test).
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_NOTHING, R_SB_WANDER]);
+    s.run(1.0);
+    // (Its own feet are put there too: an agent standing tells the game its place.)
+    let (other, place) = (FormId(R_SB_WANDER), [10500.0, 10900.0, 400.0]);
+    for _ in 0..16 {
+        s.game.tick();
+        s.ai.agents.get_mut(&other).unwrap().walker.feet = place;
+        let cell = s.game.world.peek(other).and_then(|p| p.cell);
+        s.game.set_actor_place(other, cell, place, 0.0).unwrap();
+        let (now, t) = (s.game.time, Timers::default());
+        let a = s.game.awareness.actors.entry(FormId(R_SB_NOTHING)).or_default();
+        a.observe(other, &Detection { value: 5.0, band: Band::Detected, ..Default::default() }, place, now, &t);
+        a.settle(FormId(R_SB_NOTHING), now, &t, true);
+        a.combat_began = Some(now - fnv_ai::alert::COMBAT_REACTION_SECONDS - 1.0);
+        s.game.awareness.engage.insert(FormId(R_SB_NOTHING), (100.0, 150.0));
+        s.ai.update_moved(&mut s.game, &s.nav, 0.5, &mut OnFoot);
+    }
+    assert!(s.events(R_SB_NOTHING).iter().any(|e| matches!(e, AiEvent::Close { .. })), "it closes in: {:?}", s.events(R_SB_NOTHING));
+    assert!(out_of_reach(&s).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    assert!(reach_events(&s).is_empty());
+}
+
+#[test]
+fn a_target_with_no_way_to_it_is_out_of_reach_only_on_the_second_try() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    // Far off the navmesh: no way.
+    let at = [20000.0, 20000.0, 0.0];
+    reach_fight(&mut s, at, 1.0);
+    assert!(out_of_reach(&s).is_none(), "one failed try is not enough: {:?}", s.events(R_SB_NOTHING));
+    // The retry after `NO_WAY_RETRY_SECONDS` fails again.
+    reach_fight(&mut s, at, 2.5);
+    let o = out_of_reach(&s).expect("out of reach after the retry");
+    assert_eq!(o.target, FormId::PLAYER_REF);
+    assert_eq!(reach_events(&s), vec![fnv_ai::alert::ReachWhy::NoWay]);
+}
+
+#[test]
+fn a_target_on_a_roof_is_out_of_reach_then_hidden_from_and_attacked_once_it_comes_down() {
+    use fnv_game::combat_group::{Post, PostKind};
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    // 400 units above the navmesh: a way leads below it, and ends out of a blow's reach.
+    let roof = [10500.0, 10900.0, 400.0];
+    reach_fight(&mut s, roof, 1.0);
+    assert!(out_of_reach(&s).is_none(), "the first way is walked: {:?}", s.events(R_SB_NOTHING));
+    assert!(s.events(R_SB_NOTHING).iter().any(|e| matches!(e, AiEvent::Close { .. })));
+    // It gets to the way's end below the roof and tries again.
+    reach_fight(&mut s, roof, 4.0);
+    assert!(out_of_reach(&s).is_some(), "{:?}", s.events(R_SB_NOTHING));
+    assert_eq!(reach_events(&s), vec![fnv_ai::alert::ReachWhy::WayEndsShort]);
+    // It closes in no more: it stands, facing the roof.
+    let closes = |s: &Sim| s.events(R_SB_NOTHING).iter().filter(|e| matches!(e, AiEvent::Close { .. })).count();
+    let (before, feet) = (closes(&s), s.feet(R_SB_NOTHING));
+    reach_fight(&mut s, roof, 3.0);
+    assert_eq!(closes(&s), before, "{:?}", s.events(R_SB_NOTHING));
+    assert!(dist(s.feet(R_SB_NOTHING), feet) < 1.0, "it stands");
+    // The combat AI has it hide: it goes there and stays, still out of reach.
+    let hide = [10150.0, 10150.0, 0.0];
+    s.game.awareness.tactics.posts.insert(FormId(R_SB_NOTHING), Post { at: hide, kind: PostKind::Hide, run: true });
+    reach_fight(&mut s, roof, 6.0);
+    assert!(s.events(R_SB_NOTHING).iter().any(|e| matches!(e, AiEvent::AtPost { post: PostKind::Hide, .. })), "{:?}", s.events(R_SB_NOTHING));
+    assert!(dist(s.feet(R_SB_NOTHING), hide) < 64.0);
+    assert!(out_of_reach(&s).is_some());
+    assert_eq!(closes(&s), before);
+    // A new hiding place when the old is given up (hit or seen there): it moves on.
+    let next = [10850.0, 10150.0, 0.0];
+    s.game.awareness.tactics.posts.insert(FormId(R_SB_NOTHING), Post { at: next, kind: PostKind::Hide, run: true });
+    reach_fight(&mut s, roof, 6.0);
+    assert!(dist(s.feet(R_SB_NOTHING), next) < 64.0, "{:?}", s.feet(R_SB_NOTHING));
+    // The player comes down: within the next look for a way it reaches it again, leaves
+    // its hiding place and closes in.
+    let down = [10500.0, 10900.0, 0.0];
+    reach_fight(&mut s, down, 2.5);
+    assert!(out_of_reach(&s).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    assert!(s.events(R_SB_NOTHING).iter().any(|e| matches!(e, AiEvent::Reachable { .. })));
+    assert!(!s.game.awareness.tactics.posts.contains_key(&FormId(R_SB_NOTHING)), "the hiding place is dropped");
+    assert!(closes(&s) > before, "{:?}", s.events(R_SB_NOTHING));
+    reach_fight(&mut s, down, 4.0);
+    assert!(dist(s.feet(R_SB_NOTHING), down) < 150.0, "{:?}", s.feet(R_SB_NOTHING));
+}
+
+#[test]
+fn a_target_moving_on_the_ground_is_never_out_of_reach() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    // The player runs about the cell: every way ends near where it aimed.
+    for i in 0..20 {
+        let t = i as f32 * 0.5;
+        let at = [10500.0 + 300.0 * t.cos(), 10500.0 + 300.0 * t.sin(), 0.0];
+        reach_fight(&mut s, at, 0.5);
+    }
+    assert!(reach_events(&s).is_empty(), "{:?}", s.events(R_SB_NOTHING));
 }

@@ -172,10 +172,6 @@ impl<R: std::io::Read> std::io::Read for Counted<R> {
     }
 }
 
-const LOOSE: &[&str] = &[
-    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
-];
-
 #[allow(clippy::large_enum_variant)]
 pub enum Staged {
     Tree { name: String, from: PathBuf, temp: Option<PathBuf> },
@@ -1747,13 +1743,11 @@ fn has_game_files(root: &Path) -> bool {
 }
 
 fn loose_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    LOOSE.iter().any(|n| *n == l)
+    crate::modlist::is_data_folder(name)
 }
 
 fn is_game_file(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+    crate::modlist::is_plugin_or_archive(name)
 }
 
 fn hoist(dir: &Path) -> PathBuf {

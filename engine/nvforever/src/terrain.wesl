@@ -38,7 +38,8 @@
 // only for a material that holds a height map, and never with TERRAIN_ANTI_TILING,
 // whose taps the march does not share): before the surface is set up, one march over the
 // blended depth, each layer's share (ordered shares of the painted opacity) x its own
-// set's depth x (1 - its height) on one fixed step grid, the base likewise (#3846), one
+// set's depth x (1 - its height, as the Terrain parallax contrast row reshapes it, #7403) on
+// one fixed step grid, the base likewise (#3846), one
 // without a height map adding no depth, moves the texture coordinate; then every texture (the
 // base's and the layers',
 // diffuse and normal map) is read at the one moved coordinate with the plain coordinate's
@@ -56,9 +57,10 @@ import bevy_pbr::{
     render::mesh_view_bindings::{lights, view},
     render::mesh_bindings::mesh,
     render::mesh_functions::get_local_from_world,
-    render::pbr_types::StandardMaterial,
+    render::pbr_types::{StandardMaterial, STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP},
 };
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
+@if(NVF_PHYSICAL_PBR && !SURFACE_BAKE) import nvf_assets::terrain_macro::terrain_macro_apply;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::{material_indices, material_array};
@@ -69,10 +71,10 @@ import bevy_pbr::{
 @if(TERRAIN_PARALLAX) import bevy_pbr::render::pbr_functions::calculate_view;
 @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTap, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
 @if(TERRAIN_PARALLAX && TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::TerrainTap;
-@if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_two_component, terrain_flip_y, terrain_back_face};
+@if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
-@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_two_component, terrain_flip_y, terrain_back_face};
+@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
 
 struct TerrainLayers {
@@ -86,15 +88,21 @@ struct TerrainLayers {
     // x: world units per texture repeat when the texture coordinate is worked out here and
     // the mesh's holds the fifth and sixth opacities; 0 when the mesh's is the coordinate.
     // y: world units per texture repeat, always (anti-tiling's coordinate).
+    // z: the Terrain parallax contrast row's part (terrain.rs TerrainParallaxContrast, 0 to
+    // 1, 0 by default), read by the march only (parallax_contrast).
     tile: vec4<f32>,
     // Start-up comparison parameters: depth, gain, source (global 0 / local 1), reserved.
     height: vec4<f32>,
-    // Parallax: the march's scale (terrain.rs PARALLAX_SCALE, the same for every material
-    // with a height map, so every quadrant marches on one step grid; 0 without one), its
-    // most steps, the distances its fade starts and ends at (terrain.rs PARALLAX_FADE).
+    // Parallax: the march's scale (terrain.rs PARALLAX_SCALE x max(1, k), k the Terrain
+    // parallax depth row's factor, 0 to 2; the same for every material with a height map,
+    // as each is given the row's factor, so every quadrant marches on one step grid; 0
+    // without one), its most steps (terrain.rs PARALLAX_LAYERS x max(1, k)), the distances
+    // its fade starts and ends at (terrain.rs PARALLAX_FADE). Below 100 % the scale and
+    // steps are the ones without the row; above it they grow with k, so the deepest depth
+    // stays within the scale and the steps keep their size.
     parallax: vec4<f32>,
-    // Each layer's own depth (0 without a height map): layers 0 to 3, then 4 and 5, and the
-    // base's in depths_high.z.
+    // Each layer's own depth x k (0 without a height map): layers 0 to 3, then 4 and 5, and
+    // the base's in depths_high.z.
     depths_low: vec4<f32>,
     depths_high: vec4<f32>,
 }
@@ -193,6 +201,15 @@ fn hash2(p: vec2<f32>) -> f32 {
 // The material's slot in the bindless tables (unused without bindless).
 fn material_slot(instance_index: u32) -> u32 {
     return mesh[instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+}
+
+fn layer_two_component(counts_y: u32, k: u32) -> bool {
+    return ((counts_y >> (16u + k)) & 1u) != 0u;
+}
+
+fn layer_normal_flags(base_flags: u32, counts_y: u32, k: u32) -> u32 {
+    let cleared = base_flags & ~STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP;
+    return select(cleared, cleared | STANDARD_MATERIAL_FLAGS_TWO_COMPONENT_NORMAL_MAP, layer_two_component(counts_y, k));
 }
 
 fn layer_counts(instance_index: u32) -> vec4<u32> {
@@ -448,19 +465,43 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     }
 }
 
+// The Terrain parallax contrast row's part s (the uniform's tile.z: terrain.rs
+// TerrainParallaxContrast, 0 to 1, 0 by default) [design, #7403].
+@if(TERRAIN_PARALLAX) fn parallax_contrast(instance_index: u32) -> f32 {
+    @if(BINDLESS) return terrain_layers[terrain_indices[material_slot(instance_index)].layers].tile.z;
+    @if(!BINDLESS) return terrain_layer_values.tile.z;
+}
+
+// How much the contrast curve's power grows over the row's range (terrain.rs
+// PARALLAX_CONTRAST_GAIN, whose tests read this line): 2 at 50 %, 3 at 100 %.
+const PARALLAX_CONTRAST_GAIN: f32 = 2.0;
+
+// The height `h` (1 the top, 0 the deepest) as the march reads it at the contrast row's part
+// `s`: 1 - (1 - h)^(1 + PARALLAX_CONTRAST_GAIN x s). 0 and 1 stay; every height between is
+// raised (most around the middle), so the tops widen at the surface and the cracks keep their
+// full depth over a narrower floor with steeper walls; nothing is drawn deeper than at 0. At
+// s = 0 the select returns `h` itself, bit for bit (terrain.rs `parallax_contrast_height`, its
+// CPU statement). Arithmetic on a height already read: no texture read of its own.
+@if(TERRAIN_PARALLAX) fn parallax_contrast_height(h: f32, s: f32) -> f32 {
+    return select(1.0 - pow(max(1.0 - h, 0.0), 1.0 + PARALLAX_CONTRAST_GAIN * s), h, s <= 0.0);
+}
+
 // The march's depth of the blended surface at `uv`, on the march's scale: each of the `n`
 // layers' share (index k + 1) and the base's (index 0, its scale at 6, #3846) x its scale x
-// (1 - its height map's height). One without a height map (scale 0) adds none: flat at the
-// surface, so the shift falls to nothing as those with height maps fade out, with no jump at
-// their edges (terrain.rs "Parallax").
+// (1 - its height map's height, reshaped by the contrast row: parallax_contrast_height). One
+// without a height map (scale 0) adds none: flat at the surface, so the shift falls to nothing
+// as those with height maps fade out, with no jump at their edges (terrain.rs "Parallax"). The
+// one reader of the height maps: the drawn march, its relief search and the self-shadow all
+// take their heights here.
 @if(TERRAIN_PARALLAX) fn parallax_depth_at(instance_index: u32, uv: vec2<f32>, w: array<f32, 7>, n: u32, scale: array<f32, 7>, footprint: f32) -> f32 {
     var depth = 0.0;
+    let contrast = parallax_contrast(instance_index);
     if w[0] > 0.0 && scale[6] > 0.0 {
-        depth += w[0] * scale[6] * (1.0 - layer_height(6u, instance_index, uv, footprint));
+        depth += w[0] * scale[6] * (1.0 - parallax_contrast_height(layer_height(6u, instance_index, uv, footprint), contrast));
     }
     for (var k = 0u; k < n; k += 1u) {
         if w[k + 1u] > 0.0 && scale[k] > 0.0 {
-            depth += w[k + 1u] * scale[k] * (1.0 - layer_height(k, instance_index, uv, footprint));
+            depth += w[k + 1u] * scale[k] * (1.0 - parallax_contrast_height(layer_height(k, instance_index, uv, footprint), contrast));
         }
     }
     return depth;
@@ -483,11 +524,13 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     return depth;
 }
 
-// The march's grazing clamp and relief search (terrain.rs PARALLAX_GRAZING,
-// PARALLAX_RELIEF_STEPS, whose tests read these lines): the NIF shapes' march's values
-// (vendored parallax_mapping.wesl "NVForever grazing clamp", nvf-assets authored.rs
-// PARALLAX_METHOD relief:4) [design, #3322 round 2].
-const PARALLAX_GRAZING: f32 = 0.15;
+// The march's grazing clamp, fade window, and relief search (terrain.rs PARALLAX_GRAZING,
+// PARALLAX_GRAZING_FADE_LO/HI, PARALLAX_RELIEF_STEPS, whose tests read these lines): keeps
+// exact ray-cast parallax at >= 20 deg elevation while capping the divisor at 0.25 and fading
+// smoothly to zero at shallow cliff/horizon angles so silhouettes never stretch [design, #6375].
+const PARALLAX_GRAZING: f32 = 0.25;
+const PARALLAX_GRAZING_FADE_LO: f32 = 0.08;
+const PARALLAX_GRAZING_FADE_HI: f32 = 0.34;
 const PARALLAX_RELIEF_STEPS: u32 = 4u;
 
 // How far the texture coordinate `uv` moves: steep parallax (a linear search through
@@ -531,7 +574,8 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
     // full-depth shift stays under 1 / 0.15, about 6.7 x the depth).
     let layer_count = mix(values.y, 1.0, steepness);
     let layer_depth = 1.0 / layer_count;
-    var delta = values.x * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);
+    let grazing_fade = smoothstep(PARALLAX_GRAZING_FADE_LO, PARALLAX_GRAZING_FADE_HI, steepness);
+    var delta = values.x * fade * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);
     var shift = vec2(0.0);
     var current = 0.0;
     var depth = parallax_depth_at(instance_index, uv, w, n, scale, footprint);
@@ -858,7 +902,7 @@ fn fragment(
                         let share = o;
                         var layer_n = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            layer_n = apply_normal_mapping(standard.flags, tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                            layer_n = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
                         }
                         colour = mix(colour, texel.rgb * tint * standard.base_color.rgb, share);
                         normal = mix(normal, layer_n, share);
@@ -870,7 +914,7 @@ fn fragment(
                         let texel = layer_diffuse_antitiled(k, in.instance_index, parallax_taps, parallax_fp);
                         var layer_n = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, terrain_two_component(standard.flags), terrain_flip_y(standard.flags)), false);
+                            layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, layer_two_component(counts.y, k), terrain_flip_y(standard.flags)), false);
                         }
                         colour = mix(colour, texel.rgb * tint * standard.base_color.rgb, share);
                         normal = mix(normal, layer_n, share);
@@ -899,7 +943,7 @@ fn fragment(
                         }
                         var ln = plain;
                         @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                            ln = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, terrain_two_component(standard.flags), terrain_flip_y(standard.flags)), false);
+                            ln = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, parallax_taps, parallax_fp, layer_two_component(counts.y, k), terrain_flip_y(standard.flags)), false);
                         }
                         colour += wk * (texel.rgb * tint * standard.base_color.rgb);
                         normal += wk * ln;
@@ -919,7 +963,7 @@ fn fragment(
                     texels[k] = texel;
                     paint[k] = saturate(opacity[k]);
                     @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n[k] = apply_normal_mapping(standard.flags, tbn, false, is_front, layer_normal(k, in.instance_index, uv));
+                        layer_n[k] = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal(k, in.instance_index, uv));
                     }
                 }
                 var w = terrain_ordered_shares(paint, n);
@@ -1012,7 +1056,7 @@ fn fragment(
                     colour_sum += f[k + 1u] * raw[k + 1u].rgb * tinted;
                     var layer_n = plain;
                     @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, taps, fp, terrain_two_component(flags), terrain_flip_y(flags)), false);
+                        layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, taps, fp, layer_two_component(counts.y, k), terrain_flip_y(flags)), false);
                     }
                     normal_sum += f[k + 1u] * layer_n;
                 }
@@ -1031,6 +1075,18 @@ fn fragment(
         pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * mix(1.0, SCORCHED, s), 1.0);
     }
     pbr_input.material.base_color.a = 1.0;
+    @if(NVF_PHYSICAL_PBR) {
+        let tm = terrain_macro_apply(
+            in.world_position.xyz,
+            view.world_position.xyz,
+            pbr_input.material.base_color.rgb,
+            pbr_input.N,
+            pbr_input.material.perceptual_roughness,
+        );
+        pbr_input.material.base_color = vec4(tm.albedo, 1.0);
+        pbr_input.N = tm.normal;
+        pbr_input.material.perceptual_roughness = tm.roughness;
+    }
 
     // Kaplanyan & Hill (2016) Specular AA on desert terrain under Physical lighting so
     // normal-mapped rocky slopes do not glint like wet stone at low grazing sun angles.

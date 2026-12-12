@@ -227,6 +227,9 @@ reading and the Fallout Wiki's 0.8 / 1.2 table are reversed (§2.1).
 
 [observed: captures run15b_t1 and run15b_t2, 2026-11-15] `SetRestrained 1` on a
 combatant ended combat (IsInCombat 0 from the next sample), as `tcai` did.
+NVForever ends it at the next settling (`Game::settle_awareness`, as for a
+combat-disabled actor): its targets, alarms and its own StartCombat orders go; an
+order against a restrained target stays (#7362).
 GetDetectionValue read -100 for a detector in combat without line of sight.
 These captures did not time detection loss or the search after breaking sight.
 
@@ -337,7 +340,8 @@ output:
 NVForever immediately clears detections made by the dead actor. `GetDetectingActors`,
 `GetDetected`, `GetDetectionLevel`, `GetDetectionValue`, `GetDetectedActors`, `IsActorDetected`,
 and sneak-detection queries exclude the dead detector on the same tick. This cleanup preserves living observers' cached detections of
-that actor. Explicit null/non-form receivers on `IsActorDetected` log
+that actor. A knockout hides the knocked-out NPC's detections in place instead, as
+`SetUnconscious 1` does, until it is up (#7361; unconscious.md §3). Explicit null/non-form receivers on `IsActorDetected` log
 `no_reference_call` and return `0` without falling back to `self_ref`, continuing
 script execution. Missing receivers and cold/restored detection caches continue
 to read `0`. Normal cache expiry remains owned by the engine's measurement round

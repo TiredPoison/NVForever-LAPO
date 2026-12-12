@@ -146,7 +146,7 @@ pub(crate) fn share(
         }
         let began = st.began.map_or(0.0, |(_, d)| d);
         if let Some(why) = world_ends_talk(g, loading.as_deref().is_some_and(|l| l.active()), apart, began) {
-            if g.end_dialogue() {
+            if g.break_off_dialogue() {
                 info!("co-op talk: this player's conversation with {actor} ends: {why}");
             }
         }

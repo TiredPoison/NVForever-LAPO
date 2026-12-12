@@ -556,6 +556,8 @@ fn decode(data: &GameData, path: &str) -> Result<(NifFile, Vec<u8>, Decoded), St
         let schema = data.schema.clone();
         let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&file, &bytes, &schema);
+        // Which textures this part names, by its archive (#6069: the reports' missing textures).
+        crate::texture_namers::note_mesh(data, path, &file, &dec);
         Ok((file, bytes, dec))
     })
 }

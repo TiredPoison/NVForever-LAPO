@@ -170,17 +170,21 @@ fn followers_and_teammates_from_the_index_match_the_full_walk() {
     assert_eq!(followers_both_ways(&mut g, player), vec![b]);
     assert_eq!(g.extra.index.package_of.get(&d), None);
 
-    // GetTeammates: the flag and a death (this tree has no mod companions).
+    // GetTeammates: the flag, a death, a mod companion with and without a `RefExtra`.
     assert!(teammates_both_ways(&mut g).is_empty());
     g.extra.entry(a).or_default().teammate = true;
     g.extra.entry(c).or_default().teammate = true;
     g.extra.entry(c).or_default().dead = true;
     assert_eq!(teammates_both_ways(&mut g), vec![a]);
-    g.extra.entry(b).or_default().teammate = true;
-    assert_eq!(teammates_both_ways(&mut g), vec![a, b], "in FormID order");
+    g.companions.mod_companions.insert(b, Default::default());
+    g.companions.mod_companions.insert(FormId(0x9100), Default::default());
+    g.companions.mod_companions.insert(player, Default::default());
+    let mut want = vec![a, b, FormId(0x9100)];
+    want.sort_unstable();
+    assert_eq!(teammates_both_ways(&mut g), want, "in FormID order");
     g.extra.get_mut(&a).unwrap().teammate = false;
     g.extra.entry(b).or_default().dead = true;
-    assert!(teammates_both_ways(&mut g).is_empty());
+    assert_eq!(teammates_both_ways(&mut g), vec![FormId(0x9100)]);
 }
 
 #[test]

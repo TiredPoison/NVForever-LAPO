@@ -1072,7 +1072,8 @@ impl Game<'_> {
         if self.would_attack(actor, guest) {
             return Some(self.combat_reason(actor, guest));
         }
-        let out = self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained || e.teammate);
+        let out = self.has_teammate_flag(actor)
+            || self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained);
         let radius = self.aggro_radius(actor)?;
         (!out
             && f64::from(distance) <= radius * crate::aggro::AGGRO_ATTACK_SHARE

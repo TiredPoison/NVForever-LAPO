@@ -1074,9 +1074,9 @@ pub fn drive(
     mut actors: Query<Drawn>,
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
-    fallen: Query<(), crate::furniture::Fallen>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     mut scratch: Local<DriveScratch>,
+    fallen: Query<(), crate::furniture::Fallen>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;

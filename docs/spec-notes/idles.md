@@ -256,7 +256,7 @@ below 30).
   `LooseNVDocChairExitLeft` names an existing file; no record of `FalloutNV.esm` refers to
   either by FormID, and neither name occurs in any script.
 - Built: the furniture idles' conditions can ask the game for a quest's stage
-  (`fnv_actor::furniture::UseIdles::pick_in`, `GetStage` only), so Doc Mitchell gets up by
+  (`fnv_actor::furniture::UseIdles::pick_in`: `GetStage`, and of the actor `GetInFaction` and `GetCurrentAIProcedure`, furniture.md §3), so Doc Mitchell gets up by
   his own clip. Before, a condition on anything but the furniture's user failed and he got
   up by the plain exit.
 - Open [hypothesis needed]: *when* he gets up. In ours his package is chosen again by the

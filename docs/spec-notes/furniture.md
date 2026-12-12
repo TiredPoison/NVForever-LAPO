@@ -110,6 +110,19 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   [observed]. The picker knows the first eleven and treats an IDLE with any other
   function as not chosen [design], which leaves out only the value-3 extras; those are
   chosen by the game's rules instead (§8).
+- Add-on furniture idles ask about the actor itself [observed: `UseIdles::pick` over the
+  TTW load order, 2026-12-04, #5844]: Honest Hearts' cross-legged floor sit
+  (`NVDLC02CrossLeggedSit` 0x0100DFE6: getting on `NVDLC02FloorSitCrossDown`, loop
+  `NVDLC02FloorSitCrossDynamicIdles`) asks `GetInFaction NVDLC02TribalsFaction
+  (0x0100F675) == 1`; The Pitt's work-spot loop `DLCPittSlaveDynamicIdle` asks
+  `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Procedure 50 is CANNIBAL_FEED
+  [documented: the GECK wiki's GetCurrentAIProcedure table, kept in
+  `tools/capture/observe.py` `PROCEDURES`, ai-observer.md]. The game answers both for the
+  actor picked for, with its own condition functions (`Game::eval_conditions`, the
+  procedure by `fnv_game::functions::ai_state::get_current_ai_procedure`), beside
+  `GetStage` (`engine/nvforever/src/furniture.rs` `game_value`). NVForever's procedure is
+  never 50 (no cannibal feeding procedure is built), so the Pitt loop is taken whenever
+  the actor is in its loop.
 - `IsCurrentFurnitureObj` (and `IsCurrentFurnitureRef`) may name a form list: the
   dance group `NVDance` (00117BAD, under `Sitting` before `ChildBar`) has one condition,
   `IsCurrentFurnitureObj` of FLST `DanceMarkerObjects` (00117E55: DanceMarker03,

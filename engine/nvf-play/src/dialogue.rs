@@ -313,7 +313,7 @@ pub fn shown_text(text: &str) -> String {
 /// The name an actor is shown by: its template's or base form's display name, else its
 /// Editor ID (`SimState::ref_name`).
 fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
-    sim.ref_name(Some(g), actor.0).map(str::to_string).unwrap_or_else(|| g.data.name(actor))
+    sim.ref_name(Some(g), actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(actor))
 }
 
 /// The text of the response being said in the conversation, if it has any.
@@ -1140,7 +1140,7 @@ fn sync_state(
 pub struct ChoiceButton(pub usize, pub Option<ListId>);
 
 /// Hand the menu what it shows and the selection.
-fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
+pub(crate) fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
     let v = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| view(&rt.game, &sim));
     if menu.view != v {
         menu.view = v;

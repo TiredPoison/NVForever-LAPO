@@ -2672,16 +2672,15 @@ already talking takes over at once, same topic or another; nothing is queued or 
 186. **Does a Dialogue package walk the player into its trigger location?** (P2; #2453,
      packages.md §3.) The GECK wiki says the target "will walk towards that location when
      the dialogue package starts" when Do Not Control Target Movement is off [documented];
-     ours walks the player, once within the activate distance and in sight, to 48 units
-     inside the trigger box at walking pace and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
+     ours never walks the player [design: owner decision 2026-12-10, #7293]: the actor
+     waits until the player steps into the trigger box and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
      intercom into HiddenValley01 and stop on the stairs about 300 units from Ramos's
      RamosWaitingMarker: record the player's position every frame, whether the controls
      are taken, the pace, and when the dialogue menu opens, relative to the box
      HVRamosTargetDialogTriggerREF (y from -6132 to -5408).
-     Also record whether the mouse still turns the view on either axis during the walk:
-     ours holds both, the heading turned to the point and the pitch eased to level
-     [design, #5604]. A player report saw only up-down free while walking to Sunny Smiles
-     (VCG02SunnySmilesDialogueSneakStart), so a second case is that walk on a new game.
+     If the original does walk the player, also record whether the mouse still turns the
+     view during the walk. A second case: Sunny Smiles's
+     VCG02SunnySmilesDialogueSneakStart on a new game.
 
 ## Added 2026-11-12 (the player's marker on the compass)
 
@@ -4387,3 +4386,22 @@ capture setup, so every part of a check that needs an interior is still open.
      used. Also Tab at one of the psych test's answers (Doc's chair, VCG01 stage 80).
      Ours [design]: Tab is refused at a line's own choices unless a Goodbye that only
      leaves is offered; the player chooses, so the farewell's scripts run.
+
+## Added 2026-12-10 (the Pip-Boy item card's DT at low condition, #7256)
+
+299. **Does the Pip-Boy item card show a worn item's figure at its condition, or the
+     record's?** (P2; #7256, pipboy.md §4 ITEMS, combat-rules.md "What a worn item is
+     worth".) Ours: the armour card's DT is the ARMO DNAM DT whatever the condition, while
+     the heading's DT adds each worn piece at its condition (full from half condition up,
+     `1 − (0.5 − condition)` of it below), so a player at low condition saw "DT 10" on
+     Leather Armor, Reinforced (0x001264FE, DNAM DT 10) and "DT 9.6" in the heading with a
+     Ranger Helmet (DT 4) worn too [observed: player report R-ZQC9HM8F]. The weapon card is
+     the same: DAM is the WEAP base damage, DPS is at the condition
+     (`pipboy/items.rs::weapon_dps`). In the original, on any save: (a) give the player
+     Leather Armor, Reinforced (DATA health 250) and equip it, set its health with
+     `player.SetEquippedCurrentHealth 250 2` (NVSE; slot 2, the upper body), then 125, 62
+     and 1, and at each read the ITEMS card's DT and the heading's DT; (b) the armour at
+     62 carried, not worn: the card's DT; (c) a 9mm Pistol in hand at full, 75 %, 50 % and
+     10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
+     moves the card to the heading's figure if (a) shows the card falling below half
+     condition [hypothesis: the issue's "done when"].

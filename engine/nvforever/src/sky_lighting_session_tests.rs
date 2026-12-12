@@ -32,6 +32,7 @@ pub(super) fn sky() -> SkyState {
         resume: None, flash: [0.0; 3], script_wind: None,
         moon_textures: Default::default(), lightning_request: false,
         moonlight: None, cloud_upgrade: None, display_lights: DisplayLights::default(), area_lights: [1.0; 3],
+        codemod_override: None,
     }
 }
 

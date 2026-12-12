@@ -79,7 +79,8 @@ use crate::ui_pointer::PointerState;
 use bevy::ui::{RelativeCursorPosition,UiGlobalTransform};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use fnv_sim::FormId;
-use model::{Command, MenuModel, Mode, Side};
+pub(crate) use model::Mode;
+use model::{Command, MenuModel, Side};
 use nvf_assets::GameData;
 
 /// The open menu, if any: `Some` while in `PlayState::Menu`, and while a barter menu is
@@ -303,7 +304,8 @@ fn f9_opens_nearest_container(
     let pos = space::to_game(cam.translation());
     match model::nearest_container(&sim.world, sim.refs, here.interior.map(FormId), FormId(here.world), pos) {
         Some((id, dist)) => {
-            let name = sim.base_of(id.0).and_then(|b| sim.name(b)).unwrap_or("?");
+            let name = sim.base_of(id.0).and_then(|b| sim.name(b));
+            let name = name.as_deref().unwrap_or("?");
             info!("F10: nearest container {id} ({name}) at {dist:.0} units");
             out.write(OpenContainer { container: id.0 });
         }

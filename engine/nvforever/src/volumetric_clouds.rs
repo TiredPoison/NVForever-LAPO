@@ -2368,22 +2368,35 @@ fn flat_layers_follow(shown: Res<CloudVolumeShown>, moved: Res<FlatLayersMoved>)
     shown.0 || moved.0
 }
 
+/// The weather's flat cloud layers and their render layers ([`hide_flat_layers`]).
+type FlatLayers<'w, 's> = Query<'w, 's, (Entity, &'static crate::sky::CloudLayer, Option<&'static RenderLayers>), Without<CloudVolumeProxy>>;
+
 /// After [`show_volume`] has decided whether the volume draws this frame: while it draws, the
 /// flat cloud layers move to [`FLAT_CLOUD_LAYER`] for the auxiliary views,
 /// and back to the world's layer (implicit layer 0) in the frame
-/// the volume goes, so the main view never has a frame with both or with neither. Their
-/// visibility stays the weather's (sky.rs `update_clouds`, both sets of a fade), and their
-/// entities stay (cloud_shadows.rs composes from them).
-/// The weather's flat cloud layers and their render layers ([`hide_flat_layers`]).
-type FlatLayers<'w, 's> = Query<'w, 's, (Entity, Option<&'static RenderLayers>), (With<crate::sky::CloudLayer>, Without<CloudVolumeProxy>)>;
-
-fn hide_flat_layers(mut commands: Commands, shown: Res<CloudVolumeShown>, mut moved: ResMut<FlatLayersMoved>, flat: FlatLayers) {
+/// the volume goes, so the main view never has a frame with both or with neither. A layer
+/// showing a backdrop the cover left out (cloud_shadows.rs `cover_verdict`: the night's
+/// starfield, an opaque overcast under its weather's clouds) stays on the world's layer: the
+/// volume replaces only the layers it was composed from, and draws over the backdrop (its sort
+/// key is after every flat layer's, [`SORT_BIAS`]). Their visibility stays the weather's (sky.rs
+/// `update_clouds`, both sets of a fade), and their entities stay (cloud_shadows.rs composes from
+/// them).
+fn hide_flat_layers(
+    mut commands: Commands,
+    shown: Res<CloudVolumeShown>,
+    mut moved: ResMut<FlatLayersMoved>,
+    flat: FlatLayers,
+    (cover, sky): (Option<Res<CloudCoverPublished>>, Option<Res<SkyState>>),
+) {
     let aux = RenderLayers::layer(FLAT_CLOUD_LAYER);
-    for (e, layers) in &flat {
+    let left_out = cover.as_deref().and_then(|c| c.0.as_ref()).map_or(&[][..], |c| c.left_out.as_slice());
+    for (e, cl, layers) in &flat {
+        let backdrop = !left_out.is_empty() && sky.as_deref().and_then(|s| cl.texture(s)).is_some_and(|t| left_out.iter().any(|l| l == t));
+        let hide = shown.0 && !backdrop;
         let on_aux = layers.is_some_and(|l| *l == aux);
-        if shown.0 && !on_aux {
+        if hide && !on_aux {
             commands.entity(e).insert(aux.clone());
-        } else if !shown.0 && on_aux {
+        } else if !hide && on_aux {
             commands.entity(e).remove::<RenderLayers>();
         }
     }
@@ -2603,7 +2616,7 @@ fn follow_volume(
     let reason = match (sky.as_deref(), cover.0.as_ref()) {
         (None, _) => Some("no sky"),
         _ if indoors => Some("indoors"),
-        (_, None) if refused.as_ref().is_some_and(|r| r.0.is_some()) => Some("a cloud texture without plain 2D alpha: the weather is shown flat"),
+        (_, None) if refused.as_ref().is_some_and(|r| r.0.is_some()) => Some("a cloud texture without plain 2D alpha that is no backdrop: the weather is shown flat"),
         (_, None) if cloudless => Some("a weather without cloud layers"),
         (_, None) => Some("no cloud cover"),
         _ if blended.is_none() => Some("a live weather's own cover is not composed yet: the weather is shown flat"),
@@ -2868,7 +2881,7 @@ fn physical_sun_hue(input: VolumeInputs, physical: bool) -> VolumeInputs {
 fn inputs(sky: &SkyState, c: &CloudCoverOutput, blended: &BlendedCover, temporal: bool, sky_preset: [f32; 2]) -> VolumeInputs {
     let [sky_mult, sky_sat] = sky_preset;
     let graded = |rgb: [f32; 3]| crate::sky::apply_sky_color_preset(rgb, sky_mult, sky_sat);
-    let (light_dir, light_strength) = direct_light(sky.sun_dir(), sky.sun_elevation(), sky.climate.has_moon());
+    let (light_dir, light_strength) = direct_light(sky.sun_light_dir(), sky.sun_light_elevation(), sky.climate.has_moon());
     // Under Physical lighting the clouds are lit as the dome they lie on is drawn: the
     // surfaces' sun colour and the physical sky's, in linear light (sky.rs
     // `physical_cloud_light`; graphics-enhanced.md §3.25), and composed without the
@@ -2879,7 +2892,11 @@ fn inputs(sky: &SkyState, c: &CloudCoverOutput, blended: &BlendedCover, temporal
         above_ground: crate::cloud_shadows::plane_above_ground(),
         uv_scale: c.uv_scale,
         drift: c.drift,
-        amount: blended.amount,
+        amount: sky
+            .codemod_override
+            .as_deref()
+            .and_then(|o| o.cloud_coverage)
+            .unwrap_or(blended.amount),
         bias: sky_bias(sky.weather.classification, sky.prev.as_ref().filter(|_| sky.fade < 1.0).map(|w| w.classification), sky.fade),
         light_dir,
         light_strength,
@@ -4329,6 +4346,75 @@ pub(crate) mod tests {
         assert!(proxy_mesh(&Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())).is_none());
     }
 
+    /// While the volume draws, a flat layer showing a backdrop its cover left out (the night's
+    /// starfield) stays on the main view and the layers the volume replaces move to the auxiliary
+    /// views' layer, in either set of a fade; when the volume goes they all come back, and with no
+    /// cover published nothing is kept.
+    #[test]
+    fn a_left_out_backdrop_stays_on_the_main_view() {
+        let star = "sky\\NVWastelandStarfieldSky.dds";
+        let night = fnv_world::sky::Weather {
+            form_id: 7,
+            cloud_textures: [Some(star.into()), Some("sky\\alpha.dds".into()), None, Some("sky\\alpha.dds".into())],
+            ..Default::default()
+        };
+        let day = fnv_world::sky::Weather {
+            form_id: 8,
+            cloud_textures: [Some("sky\\alpha.dds".into()), None, None, Some("sky\\NVCloudlight.dds".into())],
+            ..Default::default()
+        };
+        let sky = {
+            let mut sky = crate::sky::SkyState::default();
+            (sky.weather, sky.prev, sky.fade) = (day, Some(night), 0.5);
+            sky
+        };
+        let cover = CloudCoverOutput {
+            settling: None,
+            uv_scale: Vec2::ONE,
+            drift: [0.0; 2],
+            plane_height: 0.0,
+            mean_cover: 0.3,
+            layer_cover: [[0.0; 4]; 2],
+            layer_weathers: [Some(8), Some(7)],
+            weathers: [None, None],
+            left_out: vec![star.to_string()],
+        };
+        let mut app = App::new();
+        app.insert_resource(CloudVolumeShown(true))
+            .init_resource::<FlatLayersMoved>()
+            .insert_resource(CloudCoverPublished(Some(cover)))
+            .insert_resource(sky)
+            .add_systems(Update, hide_flat_layers);
+        // Set 1 shows the night fading out: its layer 0 is the starfield.
+        let backdrop = app.world_mut().spawn(crate::sky::CloudLayer::for_test_in(0, 1)).id();
+        let others = [(0, 0), (3, 0), (1, 1), (3, 1)].map(|(layer, set)| app.world_mut().spawn(crate::sky::CloudLayer::for_test_in(layer, set)).id());
+        let aux = RenderLayers::layer(FLAT_CLOUD_LAYER);
+        let on_aux = |app: &App, e: Entity| app.world().get::<RenderLayers>(e) == Some(&aux);
+        app.update();
+        assert!(!on_aux(&app, backdrop), "the starfield stays in the main view, behind the volume");
+        assert!(others.iter().all(|&e| on_aux(&app, e)), "the layers the volume replaces leave the main view");
+        // The fade over (the night gone): the day's layer 0 is no backdrop.
+        app.world_mut().resource_mut::<crate::sky::SkyState>().prev = None;
+        app.update();
+        assert!(on_aux(&app, backdrop) && others.iter().all(|&e| on_aux(&app, e)), "set 1 shows nothing: hidden with the rest");
+        // The night again, its cover no longer published: nothing is kept.
+        let night = app.world().resource::<CloudCoverPublished>().0.clone();
+        {
+            let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
+            sky.prev = Some(fnv_world::sky::Weather { form_id: 7, cloud_textures: [Some(star.into()), None, None, None], ..Default::default() });
+        }
+        app.world_mut().resource_mut::<CloudCoverPublished>().0 = None;
+        app.update();
+        assert!(on_aux(&app, backdrop), "no cover, no backdrop kept");
+        app.world_mut().resource_mut::<CloudCoverPublished>().0 = night;
+        app.update();
+        assert!(!on_aux(&app, backdrop), "kept again");
+        // The volume goes: every flat layer back on the main view.
+        app.world_mut().resource_mut::<CloudVolumeShown>().0 = false;
+        app.update();
+        assert!(!on_aux(&app, backdrop) && others.iter().all(|&e| !on_aux(&app, e)));
+    }
+
     /// The flat layers and the volume change over in the same frame: switched on, the frame
     /// the volume first shows (once the medium's buffer is written: a stand-in render world
     /// answers here) hides the flat layers; switched off, the frame the volume goes shows them
@@ -4391,6 +4477,7 @@ pub(crate) mod tests {
                 layer_cover: [[0.5; 4], [0.0; 4]],
                 layer_weathers: [Some(0), None],
                 weathers: [Some(WeatherCover { id: crate::sky::SkyState::default().weather.form_id, mean: 0.5, shares: [0.5, 0.0, 0.0, 0.0] }), None],
+                left_out: Vec::new(),
             })))
             .add_systems(Update, (flat_shown, follow_volume, trace_above_water, crate::medium::follow_medium, show_volume, hide_flat_layers, render_stand_in).chain());
         app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::default()));
@@ -4773,6 +4860,7 @@ pub(crate) mod tests {
             layer_cover: [[0.5; 4], [0.0; 4]],
             layer_weathers: [Some(0), None],
             weathers: [Some(WeatherCover { id: 0, mean: 0.5, shares: [0.5, 0.0, 0.0, 0.0] }), None],
+            left_out: Vec::new(),
         };
         let mut sky = crate::sky::SkyState::default();
         let blended = blend_covers(crate::cloud_shadows::live_weathers(&sky), &cover.weathers).expect("the live weather's cover");

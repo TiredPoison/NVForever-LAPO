@@ -397,6 +397,8 @@ pub fn check_views_need_specialization(
             Has<NvfSkinAlbedoBindings>,
             // NVForever patch (#6073), physical aerial perspective LUT.
             Has<NvfAerialLutBindings>,
+            // NVForever RT effects.
+            Has<NvfRtEffectsBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -426,6 +428,7 @@ pub fn check_views_need_specialization(
             nvf_rtgi_volume,
             nvf_skin_albedo,
             nvf_aerial_lut, // NVForever patch (#6073)
+            nvf_rt_effects,
         ),
     ) in views.iter_mut()
     {
@@ -510,6 +513,11 @@ pub fn check_views_need_specialization(
         // NVForever patch (#6073), physical aerial perspective LUT: likewise.
         if nvf_aerial_lut {
             view_key |= MeshPipelineKey::NVF_AERIAL_LUT;
+        }
+
+        // NVForever RT effects: as the three above. No shader def follows from the bit.
+        if nvf_rt_effects {
+            view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
         }
 
         if view.invert_culling {
@@ -3207,12 +3215,16 @@ bitflags::bitflags! {
         // them pushes its own.
         const NVF_RTGI_VOLUME                   = 1 << 30;
         // NVForever skin colour (engine/vendor/README.md): the view has
-        // `NvfSkinAlbedoBindings` (binding 51).
+        // `NvfSkinAlbedoBindings` (bindings 51-52).
         const NVF_SKIN_ALBEDO                   = 1 << 31;
         // NVForever patch (#6073), physical aerial perspective LUT: the view has
         // `NvfAerialLutBindings` (bindings 53-55).
         const NVF_AERIAL_LUT                    = 1 << 32;
-        const LAST_FLAG                         = Self::NVF_AERIAL_LUT.bits();
+        // NVForever RT effects (engine/vendor/README.md): the view has
+        // `NvfRtEffectsBindings` (bindings 58-61). Sets no shader def: a material that
+        // traces pushes its own. Bit 34 by the slot table (#6214); 33 is held for #5963.
+        const NVF_RT_EFFECTS                    = 1 << 34;
+        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()

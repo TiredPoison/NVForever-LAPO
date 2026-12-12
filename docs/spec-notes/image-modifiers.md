@@ -212,6 +212,13 @@ after it began; the pack boxes held it meanwhile) and the strain at 18.67 s; the
 Until the scripts have started the new game's screen is white [design: the script data
 loads while the room is already drawn].
 
+A black screen names what holds it (issue #7220): "screen black: held by …" when the
+graded picture goes black (the fade covers it in black, or the brightness is at nothing,
+as MQ08AllBlackedOutISFX's Cinematic Brightness Mult 0 makes it), listing the modifiers on
+the screen, the sleep fade and the death camera's black, else the image space's own
+brightness; again when that changes; "screen black: no longer" when it clears
+(`imagespace.rs` `black_text`).
+
 To look at one modifier: `nvforever ... --imod <Editor ID or 0xFormID>[@seconds]`
 (repeatable). An animated one plays again and again, a second apart; `@seconds` holds it
 at that time.

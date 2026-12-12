@@ -935,8 +935,8 @@ decides what the next query refresh costs.
     that skips it. So the tie ordering is history-dependent, as it was before;
     identical histories still give identical answers. The standalone capsules change
     which arbitrary winner a given history picks.
-  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`,
-    `hitvol_ties_*`) run the same script on both representations
+  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`) run the
+    same script on both representations. As first written, before #1459
     [observed: `cargo test -p fnv-phys --test synthetic hitvol`, 2026-11-03]:
     - 16 tests: 8 scenarios run twice, once exact (`hitvol_diff_*`, every compared
       value to the bit) and once relaxed (`hitvol_ties_*`: distances, points of rays,
@@ -963,6 +963,10 @@ decides what the next query refresh costs.
       2026-11-03].
     - Canonical tie-break (time of impact, then owner): not done; issue #1459. Done
       since, see the next item.
+    - Since #1459 all 8 exact tests pass and none is `#[ignore]`d. A passing exact test
+      implies the relaxed one (it only excuses differences the exact one already
+      rejects), so the relaxed runs, `tied` and its own test were removed (#7295): 8
+      tests, one per scenario, every compared value to the bit.
 - **Canonical tie-break** [design, #1459]. First-hit `ray` and `sweep` now return, of all
   candidates, the one with the smallest time of impact and, among exactly equal times
   (the same f32), the smallest by:

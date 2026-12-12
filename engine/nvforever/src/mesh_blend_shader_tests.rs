@@ -794,6 +794,13 @@ fn terrain_parallax_composes_with_every_folded_variant_and_is_absent_without_its
         phys_defs.push("NVF_PHYSICAL_PBR".into());
         let phys_on = compose(&modules, entry, &phys_defs);
         assert!(phys_on.contains("parallax_self_shadow"), "bindless={bindless} height={height} anti={anti}: POM self-shadow under Physical lighting");
+        // #7403: the contrast curve and its uniform read compose with the march under both
+        // lightings (the self-shadow takes its heights from the same reader), and are absent
+        // without the def.
+        for f in ["parallax_contrast_height", "parallax_contrast("] {
+            assert!(!off.contains(f), "bindless={bindless} height={height} anti={anti}: no {f} without the def");
+            assert!(on.contains(f) && phys_on.contains(f), "bindless={bindless} height={height} anti={anti}: {f} under Display and Physical lighting");
+        }
     }}
     // A bake copy never takes the def (terrain.rs `parallax_def`), but the variant composes.
     compose(&modules, entry, &terrain_defs(true, true, false, false, true));

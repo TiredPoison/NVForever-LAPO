@@ -435,8 +435,7 @@ Step 4c, first part (2026-10-10):
   aids (`--actor-pose bind`, `--actor-pose-time`, `--actor-walk-test`,
   `--actor-turn-test`, `--actor-weapon-test`), `--no-actors`, `--npc-travel` and
   `--npc-sit` keep them too. A message box a script opens holds the game, and with it
-  the actors, until the player answers it: at the start that is "Classic Pack items
-  added to inventory." on an install with the pre-order packs (in a 100-second run
+  the actors, until the player answers it: at the start that is the Classic Pack's items-added box on an install with the pre-order packs (in a 100-second run
   that left it open the clock went from 11:53 to 11:55). Smoke test:
   `NVF_PLAY_TEST_SCRIPT_MENUS=1 … --cell Goodsprings --play --hour 11.9 --run-seconds
   100`: 25 residents, 14 packages chosen, Easy Pete's noon walk into the saloon, exit 0;

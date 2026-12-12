@@ -342,10 +342,10 @@ impl Game<'_> {
         // Another co-op player's actor stands where the player does (`Game::as_player`).
         let (actor, other) = (self.as_player(actor), self.as_player(other));
         let frenzied = self.is_frenzied(actor) || self.is_frenzied(other);
-        if !frenzied && other == FormId::PLAYER_REF && self.extra.get(&actor).is_some_and(|e| e.teammate) {
+        if !frenzied && other == FormId::PLAYER_REF && self.has_teammate_flag(actor) {
             return ALLY;
         }
-        if !frenzied && actor == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.teammate) {
+        if !frenzied && actor == FormId::PLAYER_REF && self.has_teammate_flag(other) {
             return ALLY;
         }
         // Two teammates are allies too: each stands "as if in the player faction"
@@ -405,14 +405,18 @@ impl Game<'_> {
         let state = self.awareness.state(actor);
         let in_combat = state.in_combat();
         let relation = self.reaction_to(actor, by);
+        // A friend or ally a script told to ignore friendly hits ignores them before an Evil
+        // faction's area alert is weighed: SetIgnoreFriendlyHits 1 is the script's word for
+        // this actor, the alert (#1538) a rule for the faction's members at large [design,
+        // #7368].
+        if matches!(relation, ALLY | FRIEND) && self.extra.get(&actor).is_some_and(|e| e.ignore_friendly_hits) {
+            self.provocations.notes.push(Note::Ignored { actor, by, why: "it ignores friendly hits" });
+            return false;
+        }
         let area = self.evil_area_alert(actor);
         let hits = match relation {
             _ if area => 1,
             ALLY | FRIEND => {
-                if self.extra.get(&actor).is_some_and(|e| e.ignore_friendly_hits) {
-                    self.provocations.notes.push(Note::Ignored { actor, by, why: "it ignores friendly hits" });
-                    return false;
-                }
                 let allowed = hits_allowed(&s, relation, in_combat).unwrap_or(0.0);
                 match self.count_friendly_hit(actor, by, relation, allowed, in_combat) {
                     Some(hits) => hits,
