@@ -40,6 +40,17 @@ context. No successful-registration/per-frame warning is added. Original
 ScriptError payloads and reporting frequency remain intact. Fields and capture
 are session diagnostics, absent from saves and JIP-kept state.
 
+[design] One exception to that frequency: `SetGameMainLoopCallback` refusing a null
+callable (form 0, or a number below 1: "zero callable token") is reported once per
+registering mod script (registrar kind, unit, source file and owner form, with the
+error text, which names the callable), however often that script runs. Nothing is
+registered either way and the script goes on [hypothesis: the original ignores a
+null callable without a message]. A mod UDF that runs on every crosshair hover
+registered a null handler 230 times in one session [observed: 244-plugin load order,
+2026-12-12; the UDF is Corpse Looting Restrictions' `CheckContainerOnHover.gek`].
+The console and queries keep one report per line. The root cause there was
+GetFormFromMod not resolving the handler (ext-forms.md, GetFormFromMod).
+
 [design] Authored controls must use actual source file/SCPT/query/nested calls,
 real registration/removal and structured failure diagnostics, with valid neighbors,
 duplicate and nested-removal controls, force-compilation history, eviction and

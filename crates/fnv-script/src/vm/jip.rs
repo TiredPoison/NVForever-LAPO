@@ -312,11 +312,24 @@ impl Vm<'_, '_> {
             // [documented: GetFormFromMod; observed: "14" and "000014" give the player;
             // observed: `w6d11_08_form_resolution_gffm_buildref_sourcemod`,
             // `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`].
+            // A form ID written as a bare number (`GetFormFromMod "Mod.esp" 5805`) arrives
+            // as a number: its digits are the hex ID, as in the quoted form, and a plugin
+            // named without its extension is the loaded `.esm`/`.esp`/`.esl` of that name
+            // ([`Vm::gffm_plugin_form`]) [observed: Corpse Looting Restrictions'
+            // CheckContainerOnHover.gek reads JustAssortedMods' JLMMainLoopEventHandler
+            // (local ID 005805) as `GetFormFromMod "JustAssortedMods" 5805`, and
+            // hz_Empty Clicks.esp writes `"Fallout3.esm" 29384`; hypothesis: the original
+            // reads both the way their authors meant].
             "getformfrommod" | "gffm" => {
-                let (p, h) = (text(val(self, 0)?).unwrap_or_default(), text(val(self, 1)?).unwrap_or_default());
+                let p = text(val(self, 0)?).unwrap_or_default();
+                let h = match val(self, 1)? {
+                    XVal::Str(s) => s,
+                    XVal::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX) => (n as u32).to_string(),
+                    _ => String::new(),
+                };
                 let h = h.trim();
                 let h = h.strip_prefix("0x").unwrap_or(h);
-                Ok(Some(XVal::Ref(self.plugin_form(&p, h).unwrap_or(0))))
+                Ok(Some(XVal::Ref(self.gffm_plugin_form(&p, h).unwrap_or(0))))
             }
             // [documented: StringToRef; observed: "00000014" gives the player] RefToString's
             // "Plugin:hex", or a whole FormID in hex.
@@ -1311,6 +1324,22 @@ impl Vm<'_, '_> {
         let low = u32::from_str_radix(hex.trim(), 16).ok()? & 0x00FF_FFFF;
         let f = (i << 24) | low;
         self.host.form_sig(f).map(|_| f)
+    }
+
+    /// GetFormFromMod's plugin lookup: the name as given, then, for a name without an
+    /// extension, the loaded `.esm`, `.esp` or `.esl` of that name, in that order
+    /// [hypothesis: JLM support in Corpse Looting Restrictions names JustAssortedMods
+    /// without its extension and expects its form; StringToRef keeps the exact name
+    /// [`Vm::plugin_form`], since RefToString always writes the extension].
+    fn gffm_plugin_form(&mut self, name: &str, hex: &str) -> Option<u32> {
+        let name = name.trim();
+        if let Some(f) = self.plugin_form(name, hex) {
+            return Some(f);
+        }
+        if name.is_empty() || name.contains('.') {
+            return None;
+        }
+        [".esm", ".esp", ".esl"].iter().find_map(|ext| self.plugin_form(&format!("{name}{ext}"), hex))
     }
 }
 

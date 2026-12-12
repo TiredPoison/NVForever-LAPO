@@ -365,6 +365,71 @@ end
     assert_eq!(host.vars[&6], Value::Ref(0), "StringToRef must keep bare-hex-only Vm::plugin_form");
 }
 
+/// A load order with a mod at index 0x2A holding local form 005805, looked up by the
+/// exact file name only (as the game's host does).
+struct ModHost {
+    ext: ExtStore,
+    vars: HashMap<u16, Value>,
+}
+
+impl Host for ModHost {
+    fn var_kind(&mut self, _: &VarRef) -> VarKind { VarKind::Value }
+    fn ext(&mut self) -> Option<&mut ExtStore> { Some(&mut self.ext) }
+    fn get_var(&mut self, var: &VarRef) -> Result<Value, String> {
+        let fnv_script::ir::VarSlot::Local { index, .. } = var.var else { return Ok(Value::Num(0.0)) };
+        Ok(self.vars.get(&index).copied().unwrap_or(Value::Num(0.0)))
+    }
+    fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
+        if let fnv_script::ir::VarSlot::Local { index, .. } = var.var {
+            self.vars.insert(index, value);
+        }
+        Ok(())
+    }
+    fn ref_value(&mut self, _: RefIndex) -> Result<Value, String> { Ok(Value::Ref(0)) }
+    fn call(&mut self, _: u16, _: Option<Value>, _: &[ArgValue]) -> Result<Value, String> { Ok(Value::Num(0.0)) }
+    fn mod_index(&mut self, name: &str) -> Option<u32> {
+        if name.eq_ignore_ascii_case("SyntheticLoot.esp") { Some(0x2A) } else { None }
+    }
+    fn form_sig(&mut self, form: u32) -> Option<[u8; 4]> { (form == 0x2A00_5805).then_some(*b"SCPT") }
+}
+
+/// A mod's UDF fetches another mod's main-loop handler as
+/// `GetFormFromMod "Plugin" 5805`: the plugin named without its extension and the ID a
+/// bare number. Both resolve; a plugin that is not loaded and a fraction still give 0.
+#[test]
+fn getformfrommod_takes_a_bare_number_id_and_a_plugin_name_without_extension() {
+    let mut host = ModHost { ext: ExtStore::default(), vars: HashMap::new() };
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let table = FunctionTable::load(&p).expect("functions.json loads");
+    let src = r#"ref rA
+ref rB
+ref rC
+ref rD
+ref rE
+ref rF
+begin GameMode
+let rA := GetFormFromMod "SyntheticLoot" 5805
+let rB := GetFormFromMod "SyntheticLoot.esp" 5805
+let rC := GetFormFromMod "SyntheticLoot" "5805"
+let rD := GetFormFromMod "SyntheticLoot.esp" "005805"
+let rE := GetFormFromMod "OtherLoot" 5805
+let rF := GetFormFromMod "SyntheticLoot.esp" 5805.5
+end
+"#;
+    let compiled = compile(src, &table, &NoForms, None);
+    assert!(compiled.errors().next().is_none(), "{:?}", compiled.diags);
+    let dec = decode(&compiled.bytes, &table);
+    Vm::new(&table, &mut host, RunOpts { strict: true, ..RunOpts::default() })
+        .run(&dec.program.blocks[0].body)
+        .expect("runs");
+    assert_eq!(host.vars[&1], Value::Ref(0x2A00_5805), "name without extension, bare number ID");
+    assert_eq!(host.vars[&2], Value::Ref(0x2A00_5805), "bare number ID");
+    assert_eq!(host.vars[&3], Value::Ref(0x2A00_5805), "name without extension");
+    assert_eq!(host.vars[&4], Value::Ref(0x2A00_5805), "quoted form unchanged");
+    assert_eq!(host.vars[&5], Value::Ref(0), "a plugin that is not loaded");
+    assert_eq!(host.vars[&6], Value::Ref(0), "a fraction is no form ID");
+}
+
 }
 
 mod w6d11_refmap_getall_tests {

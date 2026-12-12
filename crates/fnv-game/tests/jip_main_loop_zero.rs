@@ -393,6 +393,47 @@ fn zero_callable_main_loop_registration_is_refused_once_with_registrar_and_never
     assert!(script_errors_since(&g, before_rem).is_empty());
 }
 
+/// A mod script that registers a null callable each time it runs (a UDF called on
+/// every hover) is refused once per script, not once per run, and nothing dispatches.
+#[test]
+fn zero_callable_from_the_same_mod_script_is_reported_once_across_runs() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = g.events.len();
+    let warnings = capture_warnings(|| {
+        for _ in 0..5 {
+            g.run_query("Begin Function {}\nCall OwnedMainLoopZeroReg\nEnd", RunCtx::default()).unwrap();
+            g.tick();
+        }
+    });
+    let errors = script_errors_since(&g, before);
+    assert_eq!(errors.len(), 1, "one refusal for the registering script, got {errors:?}");
+    assert!(errors[0].contains("zero callable token"), "{errors:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].get("registrar_owner_form"), Some(&serde_json::json!(REGISTRAR_ZERO)));
+}
+
+/// The construct behind the refusals: the handler fetched as
+/// `GetFormFromMod "Plugin" <bare hex digits>`, the plugin named without its extension,
+/// then registered with a delay. It resolves now, registers and runs.
+#[test]
+fn main_loop_handler_fetched_by_bare_number_and_extensionless_plugin_registers() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = g.events.len();
+    g.run_query(
+        "ref rHandler\nBegin Function {}\nlet rHandler := GetFormFromMod \"OwnedMainLoop\" 820\nSetGameMainLoopCallback rHandler 0\nSetGameMainLoopCallback rHandler 1 2\nEnd",
+        RunCtx { self_ref: Some(FormId::PLAYER_REF), ..Default::default() },
+    )
+    .unwrap();
+    assert!(script_errors_since(&g, before).is_empty(), "{:?}", script_errors_since(&g, before));
+    g.tick();
+    assert_eq!(g.world.global(COUNTER).unwrap(), 0.0, "delay 2: not due on frame 1");
+    g.tick();
+    assert_eq!(g.world.global(COUNTER).unwrap(), 1.0, "the fetched function runs once due");
+    assert!(script_errors_since(&g, before).is_empty());
+}
+
 #[test]
 fn valid_main_loop_registration_reregistration_removal_and_session_load_stay_intact() {
     let f = fixture();

@@ -101,6 +101,21 @@ hex digits); leading zeros may be dropped. Unlike BuildRef or StringToRef it doe
 resolve unloaded non-persistent references [documented: GetFormFromMod]. Its result for
 a plugin that is not loaded: returns `0`, and `"0x"`-prefixed, 8-digit, zero-padded, and lowercase hex strings all resolve (`"00000F"`, `"0000000F"`, `"0xF"`, `"104c0c"`) [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d11_08_form_resolution_gffm_buildref_sourcemod` (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`): `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`; no DLL or source consulted].
 
+Two spellings mods ship that the documented form does not cover, and how NVForever
+reads them [hypothesis: each reads the way its author meant; not yet probed in the
+original]:
+
+- The ID as a bare number, `GetFormFromMod "JustLootMenu.esp" 5805`, arrives as a
+  number; its digits are read as the hex ID (`5805` is local form `005805`). A
+  fraction, a negative number or one past 32 bits gives `0`. [observed: Corpse Looting
+  Restrictions' `CheckContainerOnHover.gek` means JustAssortedMods.esp's
+  `JLMMainLoopEventHandler`, local ID `005805`; hz_Empty Clicks.esp writes
+  `"Fallout3.esm" 29384`.]
+- The plugin named without its extension, `GetFormFromMod "JustAssortedMods" 5805`:
+  when no plugin has that exact name, the loaded `.esm`, `.esp` or `.esl` of that name,
+  in that order [observed: the same UDF; its other branch names `"JustLootMenu.esp"`
+  with the extension]. StringToRef keeps the exact name.
+
 The mod index is the top two hex digits of a loaded form's ID [documented:
 GetFormFromMod, "without the mod index, i.e. the first two numbers"]. NVForever's load
 order already assigns these (fnv-esm); D5 maps these functions onto it.

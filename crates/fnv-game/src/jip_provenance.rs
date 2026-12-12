@@ -109,6 +109,17 @@ impl Registrar {
             compiled, owner: unit.unit.owner.form(), ctx }
     }
 
+    /// The registering mod script as one key (kind, unit, source file, owner form): the
+    /// same script run again gives the same key, so a refusal can be reported once per
+    /// script [design]. `None` for the console and a query, whose every line is its own.
+    pub fn site(&self) -> Option<String> {
+        if matches!(self.kind, "console" | "query") {
+            return None;
+        }
+        let source = self.source.as_ref().map_or("", |s| &*s.value);
+        Some(format!("{}|{}|{}|0x{:08X}", self.kind, self.unit.value, source, self.owner))
+    }
+
     /// Called only after the existing original error gate admits a diagnostic.
     pub fn diagnostic(&self) -> Diagnostic {
         Diagnostic { kind: self.kind, unit: self.unit.diagnostic(),
