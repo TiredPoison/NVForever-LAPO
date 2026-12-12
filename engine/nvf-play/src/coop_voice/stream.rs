@@ -1,6 +1,6 @@
 //! One remote player's voice as a sound source for `audio_out`: an endless mono stream at
 //! 48 kHz that plays what the game thread has decoded into its ring, silence where the ring
-//! is empty. It plays through `sfx::Panned` (placed at the speaker's head, panned for the
+//! is empty. It plays through `audio_stage::Staged` (placed at the speaker's head, panned for the
 //! listener, through the room's reverb like any world sound); the loudness (distance
 //! falloff, Voice Volume, Mute) is a gain the game thread sets on it, eased here so it does
 //! not click.

@@ -11,7 +11,7 @@
 //! - **Hearing** ([`hear`]): each [`VoiceIn`] goes to its speaker's jitter buffer
 //!   ([`jitter`]), 20 ms ticks decode what it releases (or conceal or recover what was lost)
 //!   into the speaker's [`stream::VoiceLine`]. A speaker who is talking and in range gets a
-//!   sound at their head: `sfx::Panned` over the line, so it is panned for the listener
+//!   sound at their head: `audio_stage::Staged` over the line, so it is panned for the listener
 //!   and runs through the room's reverb ([`crate::reverb`]) like any world sound, its
 //!   loudness the distance falloff to the host's Voice Range, times Voice Volume, nothing
 //!   when muted. A speaker in another place is not heard.
@@ -38,7 +38,8 @@ use crate::audio_out::{stop_sound, AddAudioSource, KeepsSpeed, SoundCategory, St
 use crate::bindings::{Control, ControlInput};
 use crate::coop_mates::SocialMates;
 use crate::player::Player;
-use crate::sfx::{Panned, SecondListener, SoundAt};
+use crate::audio_stage::{Chain, Stage, Staged, Voice, VoiceSpec};
+use crate::sfx::{SecondListener, SoundAt};
 use jitter::{JitterBuffer, Playout};
 use stream::{distance_gain, VoiceLine, VoiceStream};
 use talk::{Gate, Meter, TalkMode};
@@ -415,7 +416,7 @@ fn hear(
     mut incoming: MessageReader<VoiceIn>,
     mut remotes: ResMut<Remotes>,
     mut status: ResMut<VoiceStatus>,
-    mut assets: ResMut<Assets<Panned<VoiceStream>>>,
+    (mut assets, stage): (ResMut<Assets<Staged<VoiceStream>>>, Option<Res<Stage>>),
     mut sounds: Query<&mut SoundAt, With<VoiceSound>>,
 ) {
     let now = time.elapsed_secs();
@@ -498,8 +499,17 @@ fn hear(
                 let (Some(at), Some(p)) = (at, player.as_deref()) else { continue };
                 let place = SoundAt::new(at, Some(p), second.as_deref());
                 let send = crate::reverb::for_voice(preset, reverb_on, true, true);
-                let handle = assets.add(Panned { inner: VoiceStream(r.line.clone()), pan: place.pan.clone(), reverb: send, voice_filter: false, intercom_eq: false });
-                let e = commands.spawn((AudioPlayer::<Panned<VoiceStream>>(handle), PlaybackSettings::DESPAWN, place, VoiceSound { player: id }, SoundCategory::Voice, KeepsSpeed)).id();
+                // Through the run's audio stage, as every placed voice (`crate::voice`): a
+                // point at the speaker's head in its room's reverb; the vanilla chain when the
+                // stage will not take it.
+                let spec = VoiceSpec { reverb: send, category: Some(SoundCategory::Voice), ..VoiceSpec::point(place.pan.clone()) };
+                let inner = VoiceStream(r.line.clone());
+                let staged = match stage.as_deref().map(|s| s.stage(&spec, inner.clone())) {
+                    Some(Voice::Staged(s)) => s,
+                    _ => Staged { inner, chain: Chain::Vanilla(spec) },
+                };
+                let handle = assets.add(staged);
+                let e = commands.spawn((AudioPlayer::<Staged<VoiceStream>>(handle), PlaybackSettings::DESPAWN, place, VoiceSound { player: id }, SoundCategory::Voice, KeepsSpeed)).id();
                 r.entity = Some(e);
                 r.room = room_name;
                 if !std::mem::replace(&mut r.announced, true) {
@@ -555,7 +565,7 @@ impl Plugin for CoopVoicePlugin {
             .init_resource::<Remotes>()
             .add_message::<VoiceOut>()
             .add_message::<VoiceIn>()
-            .add_audio_source::<Panned<VoiceStream>>()
+            .add_audio_source::<Staged<VoiceStream>>()
             .add_systems(Update, (forget_left, send, hear).chain().in_set(crate::PlaySet::Ui));
         settings::register(app);
         icon::build(app);

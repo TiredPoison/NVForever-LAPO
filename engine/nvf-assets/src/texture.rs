@@ -1296,7 +1296,7 @@ impl TextureCache {
     /// The handles of the images the cache holds, clamped copies included (remembered
     /// failures hold none), for the GPU ledger ([`GpuLedger`](crate::release::GpuLedger)).
     pub fn handles(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.map.values().chain(self.clamped.values()).flatten().map(|(h, _)| h)
+        self.map.values().chain(self.clamped.values()).flatten().map(|(h, _, _)| h)
     }
 
     /// Drop the textures nothing has used for `keep.secs` ([`KeepLimits`](crate::release::KeepLimits)):
@@ -1342,7 +1342,7 @@ impl TextureCache {
         let (map, clamped) = (&self.map, &self.clamped);
         let bytes = |(p, usage, clamp): &(String, TextureUsage, bool)| {
             let h = (if *clamp { clamped } else { map }).get(&(p.clone(), *usage));
-            h.and_then(|e| e.as_ref()).and_then(|(h, _)| images.get(h.id())).map_or(0, crate::release::image_bytes)
+            h.and_then(|e| e.as_ref()).and_then(|(h, _, _)| images.get(h.id())).map_or(0, crate::release::image_bytes)
         };
         let drop = idle.over_bytes(now, bound, min_age, bytes);
         for ((p, usage, clamp), _) in &drop {
@@ -1784,7 +1784,7 @@ impl TextureCache {
     /// would leave the record wrong for the other].
     fn reload_range(&self, path: &str, usage: TextureUsage, images: &Assets<Image>) -> Result<(std::ops::RangeInclusive<u32>, &Handle<Image>), String> {
         let key = (path.to_string(), usage);
-        let Some(Some((handle, _))) = self.map.get(&key) else { return Err("not held".into()) };
+        let Some(Some((handle, _, _))) = self.map.get(&key) else { return Err("not held".into()) };
         if self.clamped.get(&key).is_some_and(Option::is_some) {
             return Err("it has a clamped copy".into());
         }
@@ -1810,7 +1810,7 @@ impl TextureCache {
         self.map
             .iter()
             .filter_map(|((path, usage), entry)| {
-                let (handle, _) = entry.as_ref()?;
+                let (handle, _, _) = entry.as_ref()?;
                 let (levels, _) = self.reload_range(path, *usage, images).ok()?;
                 let top_level = self.residency.get(&(path.clone(), *usage))?.top_level;
                 // No other level to go to.
@@ -1914,7 +1914,7 @@ impl TextureCache {
     /// before and after, or why nothing changed.
     fn apply_reload(&mut self, pending: &PendingReload, decoded: Result<DecodedTexture, String>, images: &mut Assets<Image>) -> Result<(u64, u64), String> {
         let mut decoded = decoded?;
-        let held = self.map.get(&pending.key).and_then(Option::as_ref).is_some_and(|(h, _)| h.id() == pending.id);
+        let held = self.map.get(&pending.key).and_then(Option::as_ref).is_some_and(|(h, _, _)| h.id() == pending.id);
         if !held || !self.residency.contains_key(&pending.key) {
             return Err("the cache let it go meanwhile".into());
         }
