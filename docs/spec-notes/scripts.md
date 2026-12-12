@@ -506,6 +506,20 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   and neither arm's did, while `if GetStage <quest> == 0` ran its arm. So those lines' own
   SetStage / SetObjectiveDisplayed never run in the original either. That the in-game
   compiler makes the same bytes as the GECK for this text is a [hypothesis].
+  Mods ship more of the same, and the VM stopping there is that rule, not a decoding fault
+  [observed 2026-12-12: a 244-plugin Nuclear Sunset list logged two units at it, the
+  bytes read with a script of our own, outside the repo]: a quest script of NS.esm whose
+  `if` tests a one-parameter stage function twice, each time given a surplus number, joined
+  by `||` (bytes: call, number, call, number, `||`; three values left), and an effect
+  script of NS.esp whose `if` gives a one-parameter list test a surplus argument after a
+  comma (two values left). In the second the editor wrote the comma itself into the
+  expression as a token of its own (` ,`), between the call and the surplus operand
+  [observed: the same unit's bytes; not a form of the §2.3 table]. The decoder keeps it
+  as a `raw_token` (§2.7; the VM reads such an expression as 0 and the script goes on),
+  so that unit runs from its source
+  (script-compiler.md §7), whose compile drops the comma and stops at the `if` as with
+  the first. What the original does with a ` ,` token is not observed; that it is passed
+  over, so the expression stops with two values left, is a [hypothesis].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
