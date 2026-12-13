@@ -45818,3 +45818,26 @@ forbid = [
   { text = "DeviceLost", label = "the GPU device was lost with multisampled targets" },
   { text = "panicked", label = "no panic with multisampled targets" },
 ]
+
+[[scenario]]
+name = "getfollowers-getteammates-boone"
+source = "[documented: GECK wiki GetFollowers] nvse_gaps getfollowers/getteammates through the ExtraIndex (#7583): once Boone is hired by his recruit line (SetPlayerTeammate, Follow package on the player) he is the player's one teammate and one follower, read from the index as from the full walk"
+note = "As hud-sneak-companion: Boone's recruit line INFO 0x0015F30D at 3 s in NovacBoonesRoom, no one else in the cell. FollowersBooneFollowPlayerDEFAULT is a Follow package on the player [hypothesis: from its name and follower-boone]. His name prints with %n [hypothesis: 'Craig Boone', so the regex takes any name with Boone]"
+areas = ["scripts", "followers"]
+paths = ["crates/fnv-game/src/followers.rs", "crates/fnv-game/src/nvse_gaps.rs", "crates/fnv-game/src/game.rs", "crates/fnv-game/src/abilities.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "3:info:0x0015F30D:CraigBooneREF", NVF_PLAY_TEST_CONSOLE = "12:PrintC \"nvf teammates %g %n\", (ar_Size (GetTeammates)), ((GetTeammates)[0]);12.5:PrintC \"nvf followers %g %n\", (ar_Size (player.GetFollowers)), ((player.GetFollowers)[0]);13:PrintC \"nvf followers again %g\", (ar_Size (player.GetFollowers));13.5:close" }
+args = ["--cell", "NovacBoonesRoom", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 17
+expect = [
+  { re = 'CraigBooneREF: package FollowersBooneFollowPlayerDEFAULT', label = "hired: his Follow package" },
+  { re = 'script: print "nvf teammates 1 [^"]*Boone[^"]*"', label = "GetTeammates: Boone, the one teammate" },
+  { re = 'script: print "nvf followers 1 [^"]*Boone[^"]*"', label = "GetFollowers on the player: Boone, the one follower" },
+  { re = 'script: print "nvf followers again 1"', label = "a second call, the index already up, gives the same" },
+]
+order = [[
+  { re = 'CraigBooneREF: package FollowersBooneFollowPlayerDEFAULT' },
+  { re = 'script: print "nvf followers 1 ' },
+]]
+forbid = [
+  { re = 'script error in ', label = "no script error" },
+]
