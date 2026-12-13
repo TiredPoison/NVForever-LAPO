@@ -45818,3 +45818,17 @@ forbid = [
   { text = "DeviceLost", label = "the GPU device was lost with multisampled targets" },
   { text = "panicked", label = "no panic with multisampled targets" },
 ]
+
+[[scenario]]
+name = "set-essential-base-data-template"
+source = "#7072 (PR 7200; docs/spec-notes/ext-last-core.md §10): SetEssential on a Base Data template reaches the actors whose Use Base Data chain ends there; a Legate camp Securitron (VLegateCampSecuritron, Base Data from VSecuritronMk2TEMPLATE [observed: actor-flags.md]) reads its template's SetEssential 0, then 1"
+note = "the console at 14 s writes 0 on the template and reads the child reference, then writes 1 and reads it again; before #7072 the child read neither write (the two reads were equal). LegateCampSecuritron01REF's base being VLegateCampSecuritron is a hypothesis to check with fnvtool before the first run"
+areas = ["scripts", "knockouts"]
+paths = ["crates/fnv-game/src/functions/actor.rs", "crates/fnv-game/tests/actor_base_flags.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "14:SetEssential VSecuritronMk2TEMPLATE 0;LegateCampSecuritron01REF.IsEssential;SetEssential VSecuritronMk2TEMPLATE 1;LegateCampSecuritron01REF.IsEssential;15:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
+run_seconds = 18
+order = [[
+  { re = 'console: IsEssential on LegateCampSecuritron01REF >> 0\.00', label = "SetEssential 0 on its Base Data template: not essential" },
+  { re = 'console: IsEssential on LegateCampSecuritron01REF >> 1\.00', label = "SetEssential 1 on the template reaches it (#7072)" },
+]]
