@@ -1,0 +1,10 @@
+{
+ "format": "fnv.script.actions/1",
+ "title": "smoke: the interpreter's per-statement cost work keeps its behaviour (PR #7568): string-map order and lookup without case, foreach over a string map, array_var rewrites in a loop, a deep classic expression",
+ "actions": [
+  {"op": "query", "label": "string map foreach", "script": "array_var aList\narray_var aEl\nstring_var sOut\nfloat fX\nBegin Function { }\nlet aList := ar_Map \"b\"::2, \"A\"::1, \"c\"::3\nlet sOut := \"\"\nlet fX := 0\nforeach aEl <- aList\nlet sOut := sOut + aEl[\"key\"]\nlet fX := fX + aEl[\"value\"]\nloop\nlet sOut := sOut + (sv_Construct \"=%g\" fX)\nSetFunctionValue sOut\nEnd\n"},
+  {"op": "query", "label": "string map lookup without case", "script": "array_var aList\nBegin Function { }\nlet aList := ar_Map \"Key\"::5, \"other\"::1\nSetFunctionValue aList[\"KEY\"]\nEnd\n"},
+  {"op": "query", "label": "array_var rewrites", "script": "array_var a\nint i\nBegin Function { }\nwhile i < 2000\nlet a := ar_List i, i + 1, i + 2\nlet i := i + 1\nloop\nSetFunctionValue (ar_Size a) + a[2]\nEnd\n"},
+  {"op": "query", "label": "deep expression", "script": "int x\nBegin Function { }\nset x to 1 + (2 + (3 + (4 + (5 + (6 + (7 + (8 + (9 + (10 + (11 + (12 + (13 + (14 + (15 + (16 + (17 + 18))))))))))))))))\nSetFunctionValue x\nEnd\n"}
+ ]
+}

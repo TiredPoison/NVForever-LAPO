@@ -45818,3 +45818,19 @@ forbid = [
   { text = "DeviceLost", label = "the GPU device was lost with multisampled targets" },
   { text = "panicked", label = "no panic with multisampled targets" },
 ]
+
+[[scenario]]
+name = "vm-statement-cost"
+kind = "tool"
+source = "PR #7568 (the interpreter's per-statement allocations): Vm::eval's in-place operand stack, the allocation-free string-key order (cmp_lowercase), ExtStore::release/sweep and the borrowed declared types keep what scripts see: a string map's keys in order without case (\"Abc=6\", the PR's jip10 test), a lookup without case, an array_var rewritten 2,000 times keeps its last array, and a classic expression deeper than the 16 operands kept in place gives its sum"
+note = "the deep expression: right-nested so its postfix form holds 18 operands at once, past EVAL_INLINE (16) [hypothesis: the compiler emits postfix, as the classic scripts are]; its value is checked whatever the depth"
+areas = ["scripts", "extender"]
+paths = ["crates/fnv-script/src/vm.rs", "crates/fnv-script/tests/vm_statement_cost.rs", "crates/fnv-game/src/game.rs", "crates/fnv-game/tests/jip10.rs", "tools/smoke/fixtures/vm-statement-cost.actions.json"]
+commands = [["script", "run", "{data}", "FalloutNV.esm", "--schema", "schemas/fnv", "--actions", "tools/smoke/fixtures/vm-statement-cost.actions.json"]]
+expect = [
+  { json = "observations.?label=string map foreach.value", equals = "Abc=6", label = "keys in order without case, values summed (XKey::cmp via cmp_lowercase, foreach_array)" },
+  { json = "observations.?label=string map lookup without case.value", equals = 5, label = "m[\"KEY\"] finds \"Key\" (same/cmp_lowercase)" },
+  { json = "observations.?label=array_var rewrites.value", equals = 2004, label = "3 elements, the last one 1999 + 2 (release of each old array, sweep)" },
+  { json = "observations.?label=deep expression.value", equals = 171, label = "1 + ... + 18 through Vm::eval's stack past its in-place part" },
+  { json = "observations.*.error", count = 0, label = "no query fails" },
+]
