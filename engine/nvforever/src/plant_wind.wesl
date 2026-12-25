@@ -31,7 +31,7 @@ import bevy_pbr::{
     render::view_transformations::position_world_to_clip,
 };
 import bevy_render::globals::Globals;
-import nvforever::wind_field::{nvf_tree_sway, nvf_wind_gust, nvf_wind_push};
+import nvforever::wind_field::{nvf_tree_sway, nvf_wind_gust, nvf_wind_push, nvf_local_wind_offset, nvf_local_wind_bend};
 @if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::{Vertex, VertexOutput, decompress_vertex};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{Vertex, VertexOutput, decompress_vertex};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::globals;
@@ -122,6 +122,19 @@ fn swing(world_from_local: mat4x4<f32>, leaf: vec4<f32>, wind: vec4<f32>, side: 
     let moved = arm + far * (wind.xyz * along + side * over + vec3<f32>(0.0, up, 0.0));
     return moved * (far / max(length(moved), 1e-6)) - arm;
 }
+
+// The local wind (wind_field.wesl; local_wind.rs: a shot, a blast, a swing, a creature going by):
+// where a vertex standing at `placed` and moved by `bent` (the weather's wind; nothing in a calm)
+// is moved to by the push at its place, by the share of the bend it takes (`bend.x`: the foot and
+// rigid wood stand), bent and not stretched. Called only while a source is alive (the caller's one
+// uniform test), in a calm too. The frame before is given this frame's table: a source's own
+// coming and going is not in the motion vectors.
+fn plant_local(world_from_local: mat4x4<f32>, placed: vec3<f32>, bent: vec3<f32>, bend: vec2<f32>) -> vec3<f32> {
+    let push = nvf_local_wind_offset(globals.nvf_local_wind_info, globals.nvf_local_wind, placed);
+    let lever = max(bend.y, 0.0) * length(world_from_local[0].xyz);
+    return nvf_local_wind_bend(bent, push.xz * abs(bend.x), lever);
+}
+
 @vertex
 fn vertex(vertex_no_morph: Vertex, @location(9) plant_leaf: vec4<f32>, @location(10) plant_root: vec4<f32>) -> VertexOutput {
     var out: VertexOutput;
@@ -130,9 +143,13 @@ fn vertex(vertex_no_morph: Vertex, @location(9) plant_leaf: vec4<f32>, @location
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
     @if(VERTEX_UVS_B) {
         let wind = globals.nvf_wind;
+        let placed = out.world_position.xyz;
         if bending(globals.nvf_weather.x, wind) {
             let base = out.world_position.xyz;
             out.world_position = vec4<f32>(base + plant_offset(world_from_local, v.uv_b, plant_leaf, plant_root, wind, globals.nvf_drift.xy, globals.time), 1.0);
+        }
+        if globals.nvf_local_wind_info.x > 0.0 {
+            out.world_position = vec4<f32>(placed + plant_local(world_from_local, placed, out.world_position.xyz - placed, v.uv_b), 1.0);
         }
     }
     out.position = position_world_to_clip(out.world_position.xyz);
@@ -158,11 +175,15 @@ fn vertex(vertex_no_morph: Vertex, @location(9) plant_leaf: vec4<f32>, @location
         var previous_world = mesh_functions::mesh_position_local_to_world(previous_model, vec4<f32>(v.position, 1.0));
         @if(VERTEX_UVS_B) {
             let previous_wind = globals.nvf_previous_wind;
+            let previous_placed = previous_world.xyz;
             if bending(globals.nvf_weather.z, previous_wind) {
                 let previous_time_unwrapped = globals.time - globals.delta_time;
                 let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
                 let previous_base = previous_world.xyz;
                 previous_world = vec4<f32>(previous_base + plant_offset(previous_model, v.uv_b, plant_leaf, plant_root, previous_wind, globals.nvf_drift.zw, previous_time), 1.0);
+            }
+            if globals.nvf_local_wind_info.x > 0.0 {
+                previous_world = vec4<f32>(previous_placed + plant_local(previous_model, previous_placed, previous_world.xyz - previous_placed, v.uv_b), 1.0);
             }
         }
         out.previous_world_position = previous_world;

@@ -107,6 +107,12 @@
 //!     (weather_fx.rs: the model placed and taken away at its fade threshold) is unchanged, and
 //!     snow, ash and dust models, Advanced weather off and steady weather keep the file's rate
 //!     exactly (the share 1).
+//! - **The local wind** (docs/design/weather-wind.md §5, `crate::local_wind`; the Local gusts
+//!   row, with Advanced weather): while a source of it is alive (a shot, a blast, a swing, a
+//!   creature going by), the particles of every system in the world's space but the weather's
+//!   own are pushed along the local air at their place ([`stir`]): smoke, dust, sparks, a
+//!   muzzle's puff. Never slowed, nothing across the air's way touched. With no source alive,
+//!   or the row off, every system is simulated as before, bit for bit.
 //! - Not built: turbulence, spawn-on-death; a mesh emitter's meshes stay where the file
 //!   puts them; gravity strength keys from the first sequence only.
 
@@ -185,6 +191,34 @@ pub fn relax(vel: Vec3, air: Vec2, dt: f32) -> Vec3 {
     let target = slant_capped(air, vel.z);
     let k = 1.0 - (-dt / AIR_TAU).exp();
     Vec3::new(vel.x + (target.x - vel.x) * k, vel.y + (target.y - vel.y) * k, vel.z)
+}
+
+/// Seconds a particle takes to mostly pick up the local air's speed along its way
+/// ([`stir`]) [design: well inside a muzzle puff's life, slow enough that a spark thrown
+/// across a gust keeps most of its own flight].
+pub const STIR_TAU: f32 = 0.18;
+
+/// A particle's velocity after `dt` seconds in the local wind's `air` at its place
+/// (`crate::local_wind`: a shot, a blast, a swing, a creature going by; the same space and
+/// units as `vel`): pushed along the air's way until it goes that way as fast as the air,
+/// the same for one long frame as for many short ones. It is never slowed and nothing
+/// across the air's way is touched, so the authored launch, gravity and drag stay: smoke
+/// that hangs is carried off, a spark already faster than the gust flies as it did. Apart
+/// from [`relax`], which is the weather's drops' alone and replaces their drift
+/// [design; particles taking a local air beside the ambient one after Feeley, "Interactive
+/// Wind and Vegetation in God of War" (SIGGRAPH 2019), slides 38-41; no code or numbers
+/// taken].
+pub fn stir(vel: Vec3, air: Vec3, dt: f32) -> Vec3 {
+    let speed = air.length();
+    if dt.is_nan() || dt <= 0.0 || !speed.is_finite() || speed <= 0.0 {
+        return vel;
+    }
+    let way = air / speed;
+    let lacks = speed - vel.dot(way);
+    if lacks.is_nan() || lacks <= 0.0 {
+        return vel;
+    }
+    vel + way * (lacks * (1.0 - (-dt / STIR_TAU).exp()))
 }
 
 /// How far on average, over a life of `life` seconds, a drop relaxing towards a new
@@ -1626,13 +1660,19 @@ pub(crate) fn emit(
 }
 
 /// Ageing and movement of every live particle; the weather's drops also follow the air
-/// and go under known cover (module notes, "The weather's drops").
-pub(crate) fn simulate(time: Res<Time>, mut p: ResMut<Particles>, cover: Option<Res<crate::rain_cover::RainCover>>) {
+/// and go under known cover (module notes, "The weather's drops"). Every other system in
+/// the world's space is stirred by the local wind while a source of it is alive ([`stir`]):
+/// with none (the row off, too) `local` is `None` and nothing more is done for any particle.
+pub(crate) fn simulate(time: Res<Time>, mut p: ResMut<Particles>, cover: Option<Res<crate::rain_cover::RainCover>>, local: Option<Res<crate::local_wind::LocalWind>>) {
     let dt = time.delta_secs();
     let cover = cover.as_deref();
+    let local = local.as_deref().filter(|l| l.alive());
     let (mut alive, mut rain_alive, mut covered) = (0, 0, 0u64);
     for live in p.systems.values_mut().flatten().flatten() {
         let (air, weather) = (live.air, live.weather);
+        // Not the weather's drops (theirs is the weather's wind) nor a camera overlay's
+        // systems (their space is the camera's, not the world's).
+        let stirred = local.filter(|_| !weather && air.is_none() && !live.camera_local);
         let d = &live.def;
         for q in &mut live.particles {
             q.age += dt;
@@ -1668,6 +1708,13 @@ pub(crate) fn simulate(time: Res<Time>, mut p: ResMut<Particles>, cover: Option<
             }
             if let Some(air) = air {
                 q.vel = relax(q.vel, air, dt);
+            }
+            if let Some(local) = stirred {
+                // Nothing (and no more than a box test) for a particle outside every source.
+                let near = local.air_at_game(q.pos);
+                if near != Vec3::ZERO {
+                    q.vel = stir(q.vel, near, dt);
+                }
             }
             let to = q.pos + q.vel * dt;
             match d.colliders.iter().find_map(|c| c.hit(&q.frame, q.pos, to, q.vel)) {

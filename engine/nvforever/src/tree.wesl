@@ -39,7 +39,7 @@ import bevy_pbr::{
     render::view_transformations::position_world_to_clip,
 };
 import bevy_render::globals::Globals;
-import nvforever::wind_field::{nvf_tree_sway, nvf_wind_gust, nvf_wind_push};
+import nvforever::wind_field::{nvf_tree_sway, nvf_wind_gust, nvf_wind_push, nvf_local_wind_offset, nvf_local_wind_bend};
 @if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::{Vertex, VertexOutput};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{Vertex, VertexOutput, FragmentOutput};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::globals;
@@ -91,6 +91,9 @@ const SHIVER: f32 = 0.3;
 // trees alike).
 const SWAY_ALONG: f32 = 0.35;
 const SWAY_ACROSS: f32 = 0.2;
+// The share of the local wind's push (`rock`) a big tree's top takes of a shrub's [design: as its
+// lean is to a shrub's, LEAN_TREE to LEAN_SHRUB].
+const LOCAL_BIG: f32 = 0.34;
 // The distance a big tree reads the gusts as from: too far for the ripples, which are smaller
 // than its crown.
 const GUST_FROM: f32 = 5000.0;
@@ -148,7 +151,19 @@ fn rock(world_from_local: mat4x4<f32>, local: vec3<f32>, wind: vec4<f32>, shared
     // Bent, not stretched: the point keeps its distance from the foot (grass.wesl `sway`).
     let z = max(local.z, 0.0) * scale;
     let drop = z - sqrt(max(z * z - along * along - across * across, 0.0));
-    return wind.xyz * along + vec3<f32>(-wind.z, 0.0, wind.x) * across - vec3<f32>(0.0, drop, 0.0);
+    let leant = wind.xyz * along + vec3<f32>(-wind.z, 0.0, wind.x) * across - vec3<f32>(0.0, drop, 0.0);
+    // The local wind (wind_field.wesl; local_wind.rs: a shot, a blast, a swing, a creature going
+    // by): its push at the point's own place, on top of the gust's lean and in a calm too, by the
+    // lean's own weight over the height (the foot and the low trunk stand; a big tree takes
+    // LOCAL_BIG of it), bent and not stretched. Without a source alive (the row off, too) this is
+    // one uniform test. The frame before is given this frame's table: a source's own coming and
+    // going is not in the motion vectors.
+    if globals.nvf_local_wind_info.x > 0.0 {
+        let at = (world_from_local * vec4<f32>(local, 1.0)).xyz;
+        let push = nvf_local_wind_offset(globals.nvf_local_wind_info, globals.nvf_local_wind, at);
+        return nvf_local_wind_bend(leant, push.xz * (h * h * mix(1.0, LOCAL_BIG, big)), z);
+    }
+    return leant;
 }
 
 // How far a leaf card rustles: it tilts by TILT times this (radians) and flutters along the

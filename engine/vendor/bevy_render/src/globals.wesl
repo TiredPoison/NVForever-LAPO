@@ -27,7 +27,7 @@ struct Globals {
     // The Pip-Boy's screen glass: x its drops, y its runs (0 with the row off).
     nvf_gear_screen: vec4<f32>,
     // NVForever: the actors' wetness (globals.rs NvfActorWet; nvforever actor_wet.rs): x the
-    // largest film or drops of any slot (plus 2 with the living drops on), y, z, w the props'
+    // largest film or drops of any slot (plus 2 with the living drops on, 2 more with the streams row), y, z, w the props'
     // film, drops and clock; then slot k's film and drops in vector k / 2, xy for an
     // even k, zw for an odd one (globals.rs NVF_ACTOR_PAIRS vectors).
     nvf_actor_info: vec4<f32>,

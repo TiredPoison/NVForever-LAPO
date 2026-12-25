@@ -94,3 +94,104 @@ fn nvf_wind_gust(world: vec2<f32>, carried: vec2<f32>, strength: f32, distance: 
     }
     return clamp(0.5 + 0.8 * n, 0.0, 1.0);
 }
+
+// The local wind (local_wind.rs, docs/design/weather-wind.md §5) ------------------------------
+//
+// Short-lived pushes of air about the player: a shot, a blast, a swing, a creature on the move.
+// A compact table of sources, each a sphere whose air is strongest inside and nothing at its
+// reach, added to whatever the weather's wind does; they never change that wind [design; the
+// idea of a few shared short-lived sources after Rockenbeck, "Blowing from the West" (GDC 2021),
+// and of sources that blow one way, outwards or round after Feeley, "Interactive Wind and
+// Vegetation in God of War" (SIGGRAPH 2019); no code or numbers taken]. local_wind.rs holds the
+// same functions for the CPU, line for line; its tests compare the two.
+//
+// The table is the frame's globals' (globals.wesl `nvf_local_wind_info`, `nvf_local_wind`),
+// handed in as arguments: `info.x` how many sources are alive, source k in vectors 2k (xyz its
+// place in the world, w its reach) and 2k + 1 (xyz its push, w its kind and strength packed:
+// the whole part 0 one way, 1 outwards, 2 round an axis; the fraction its strength 0-1). A
+// caller tests `info.x > 0.0` before it calls, so a frame without a source costs that one test.
+
+// The most sources the table holds (globals.rs NVF_LOCAL_WIND_SOURCES).
+const NVF_LOCAL_WIND_SOURCES: u32 = 8u;
+// The air's speed (units a second) at the strongest ring of a source of strength 1 that blows
+// outwards or round [design].
+const NVF_LOCAL_WIND_SPEED: f32 = 1600.0;
+// How far a vertex that takes the whole push moves, in seconds of the air's travel, and the most
+// it moves (game units) however hard the air [design].
+const NVF_LOCAL_WIND_LEAN_SECS: f32 = 0.035;
+const NVF_LOCAL_WIND_MOST: f32 = 40.0;
+// x (1 - x^2)^2 is largest at x = 1 / sqrt(5), where it is 0.28622: its inverse, so the strongest
+// ring of a source that blows outwards or round has the source's whole speed.
+const NVF_LOCAL_WIND_RING: f32 = 3.4939;
+// The lean the local push may bring a vertex to, as a share of its height above the foot (what
+// leans further already keeps its lean).
+const NVF_LOCAL_WIND_BEND: f32 = 0.9;
+
+// The air one source moves at `at` (world units a second): nothing at its reach and beyond,
+// smoothly more towards the middle. One way: its push. Outwards: away from its place, nothing at
+// the very middle (no direction there), most a little under half way out. Round: about its axis
+// (`push.xyz`, unit), the same profile.
+fn nvf_local_wind_source(place: vec4<f32>, push: vec4<f32>, at: vec3<f32>) -> vec3<f32> {
+    let reach = place.w;
+    if reach <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let d = at - place.xyz;
+    let x2 = dot(d, d) / (reach * reach);
+    if x2 >= 1.0 {
+        return vec3<f32>(0.0);
+    }
+    let fall = (1.0 - x2) * (1.0 - x2);
+    let kind = floor(push.w);
+    let strength = push.w - kind;
+    if kind < 0.5 {
+        return push.xyz * fall;
+    }
+    let ring = NVF_LOCAL_WIND_RING * NVF_LOCAL_WIND_SPEED * strength * fall / reach;
+    if kind < 1.5 {
+        return d * ring;
+    }
+    return cross(push.xyz, d) * ring;
+}
+
+// The air all the sources move at `at` (world units a second), beside the weather's wind.
+fn nvf_local_wind_air(info: vec4<f32>, sources: array<vec4<f32>, 16>, at: vec3<f32>) -> vec3<f32> {
+    var air = vec3<f32>(0.0);
+    if info.x <= 0.0 {
+        return air;
+    }
+    let count = min(u32(info.x), NVF_LOCAL_WIND_SOURCES);
+    for (var k = 0u; k < count; k += 1u) {
+        air += nvf_local_wind_source(sources[2u * k], sources[2u * k + 1u], at);
+    }
+    return air;
+}
+
+// How far that air moves a vertex that takes the whole push (world units): the air's travel in
+// NVF_LOCAL_WIND_LEAN_SECS, held under NVF_LOCAL_WIND_MOST. A plant scales it by the weight the
+// gust's lean has on the vertex, so feet, trunks and rigid shapes stay where they are.
+fn nvf_local_wind_offset(info: vec4<f32>, sources: array<vec4<f32>, 16>, at: vec3<f32>) -> vec3<f32> {
+    if info.x <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let push = nvf_local_wind_air(info, sources, at) * NVF_LOCAL_WIND_LEAN_SECS;
+    return push / sqrt(1.0 + dot(push, push) / (NVF_LOCAL_WIND_MOST * NVF_LOCAL_WIND_MOST));
+}
+
+// A vertex the weather's wind has moved by `offset` (world; y up) pushed on by `push` (world x,
+// z; the local offset times the vertex's own weight): it bends further and does not stretch.
+// `lever` is its height above its foot: the lean is held to NVF_LOCAL_WIND_BEND of it (or to what
+// it already was, where that is more), and the vertex sinks by what the further lean takes of
+// its height. A push of nothing gives `offset` back exactly.
+fn nvf_local_wind_bend(offset: vec3<f32>, push: vec2<f32>, lever: f32) -> vec3<f32> {
+    let before = offset.xz;
+    let most = max(NVF_LOCAL_WIND_BEND * lever, length(before));
+    var after = before + push;
+    let far = length(after);
+    if far > most {
+        after *= most / far;
+    }
+    let stood = sqrt(max(lever * lever - dot(before, before), 0.0));
+    let stands = sqrt(max(lever * lever - dot(after, after), 0.0));
+    return vec3<f32>(after.x, offset.y - (stood - stands), after.y);
+}

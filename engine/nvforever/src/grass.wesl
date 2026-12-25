@@ -58,7 +58,7 @@ import bevy_pbr::{
     render::view_transformations::position_world_to_clip,
 };
 import bevy_render::globals::Globals;
-import nvforever::wind_field::{nvf_wind_drift, nvf_wind_gust, nvf_wind_push};
+import nvforever::wind_field::{nvf_wind_drift, nvf_wind_gust, nvf_wind_push, nvf_local_wind_offset, nvf_local_wind_bend};
 // The instanced entry has its own vertex input (`GrassVertex`): Bevy's `Vertex` declares a
 // position at location 0, which its bucket meshes do not have.
 @if(PREPASS_PIPELINE && !GRASS_INSTANCED) import bevy_pbr::prepass::io::Vertex;
@@ -216,6 +216,9 @@ fn gust_at(foot: vec3<f32>, drift: vec4<f32>, field: vec4<f32>, time: f32, far: 
 // the rest]. Vertices of a sway weight under STIFF_FULL take less of it; those of 0 stand still.
 const LEAST_LEAN: f32 = 0.9;
 const STIFF_FULL: f32 = 0.08;
+// The height over its foot (game units) from which a vertex takes the whole of the local wind's
+// push (`deform`) [design].
+const LOCAL_TALL: f32 = 48.0;
 
 // How far along the wind a vertex moves, and down with the bend. `strength` is the wind's, 0-1.
 fn sway(world: vec3<f32>, foot: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, shared_field: bool, strength: f32, gust: f32, time: f32) -> vec2<f32> {
@@ -245,8 +248,21 @@ fn sway(world: vec3<f32>, foot: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, mot
 fn deform(base: vec3<f32>, foot: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, shared_field: bool, strength: f32, gust: f32, time: f32, camera: vec3<f32>, burn: f32, thin: f32, distance_sink: bool) -> vec3<f32> {
     var world = base;
     let moved = sway(world, foot, uv_b, wind, motion, shared_field, strength, gust, time);
-    world += wind.xyz * moved.x;
-    world.y -= moved.y;
+    // The local wind (wind_field.wesl; local_wind.rs: a shot, a blast, a swing, a creature going
+    // by): its push at the vertex's height over the foot, on top of the gust's lean and in a calm
+    // too, by the weights the gust's least lean has (stiff feet stand; LOCAL_TALL and taller take
+    // all of it), bent and not stretched. Without a source alive (the row off, too) this is one
+    // uniform test and the vertex is where it was before there was any. The frame before is given
+    // this frame's table: a source's own coming and going is not in the motion vectors (it lasts
+    // a fraction of a second and moves a blade a few pixels).
+    if globals.nvf_local_wind_info.x > 0.0 && uv_b.x > 0.0 {
+        let push = nvf_local_wind_offset(globals.nvf_local_wind_info, globals.nvf_local_wind, foot + vec3<f32>(0.0, uv_b.y, 0.0));
+        let weight = saturate(uv_b.x / STIFF_FULL) * saturate(uv_b.y / LOCAL_TALL);
+        world += nvf_local_wind_bend(wind.xyz * moved.x - vec3<f32>(0.0, moved.y, 0.0), push.xz * weight, uv_b.y);
+    } else {
+        world += wind.xyz * moved.x;
+        world.y -= moved.y;
+    }
     let far = select(0.0, clamp((distance(camera, world) - motion.y) / motion.z, 0.0, 1.0), distance_sink);
     let gone = max(max(far, thin), saturate(burn * 2.0 - 1.0));
     world.y -= gone * (uv_b.y + SINK);

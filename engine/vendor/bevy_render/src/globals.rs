@@ -114,7 +114,7 @@ pub struct NvfActorWet {
     /// Slot k's film and drops (0-1 each): vector k / 2, xy for an even k, zw for an odd one.
     pub slots: [Vec4; NVF_ACTOR_PAIRS],
     /// x: the largest film or drops of any slot (0: every actor dry, the shaders' first test),
-    /// plus 2 while nvforever's Droplets on characters row is on (actor_wet.rs `carry`); y, z, w:
+    /// plus 2 while nvforever's Droplets on characters row is on (actor_wet.rs `carry`; 2 more with Water streams on characters, `carry_rows`); y, z, w:
     /// the props' film, drops and drops' clock (nvforever prop_wet.rs `publish`; w the actors'
     /// own clock while the props are off).
     pub info: Vec4,
