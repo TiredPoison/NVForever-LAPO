@@ -1,4 +1,4 @@
-//! nvforever â€” the NVForever game binary. Started with no argument that chooses a world or
+//! nvforever — the NVForever game binary. Started with no argument that chooses a world or
 //! a mode (`MODE_ARGS`; e.g. double-clicked, or with `--data` and window or sound switches
 //! only) it is the game on its main menu, as `--play --menu`. `--explore`, or `--cell`,
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
@@ -541,7 +541,7 @@ struct Args {
     #[arg(long)]
     hour: Option<f32>,
     /// Weather Editor ID or load-order FormID, kept for the whole run (default: the
-    /// weather system's rolls, docs/spec-notes/world.md Â§6; the parity lab's frames pin it).
+    /// weather system's rolls, docs/spec-notes/world.md §6; the parity lab's frames pin it).
     #[arg(long)]
     weather: Option<String>,
     /// During play, fade to this weather Editor ID, hold it briefly, then fade back to --weather
@@ -631,7 +631,7 @@ struct Args {
     /// Put an image space modifier on the screen, by Editor ID or 0xFormID, for looking
     /// at one outside the scripts that play it: an animated one plays again and again, a
     /// second apart; with `@<seconds>` it is held at that time after its start
-    /// (docs/spec-notes/image-modifiers.md Â§6). Repeatable.
+    /// (docs/spec-notes/image-modifiers.md §6). Repeatable.
     #[arg(long, value_name = "MODIFIER[@SECONDS]")]
     imod: Vec<String>,
     /// Play this image space modifier (Editor ID or 0xFormID) when the player dies, on
@@ -642,7 +642,7 @@ struct Args {
     /// 2026-10-26, once the first-person flicker was fixed; off from 2026-10-13 for their
     /// frame cost and that flicker). Runs without --play (screenshots, the parity lab)
     /// keep them off: the original game casts no sun shadows from the world
-    /// (docs/spec-notes/world.md Â§6, "Sun path and shadows").
+    /// (docs/spec-notes/world.md §6, "Sun path and shadows").
     /// `--sun-shadows=performance` chooses the cheaper mode (shadow_rate.rs); a bare
     /// `--sun-shadows` or `=quality` the default one.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "quality", require_equals = true)]
@@ -686,7 +686,7 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     grass_density: f32,
     /// Factors on the ambient light and on the sun's light for grass, "ambient,sun"
-    /// (docs/spec-notes/grass.md Â§5).
+    /// (docs/spec-notes/grass.md §5).
     #[arg(long, default_value = "1.3,0.25")]
     grass_light: String,
     /// Edge of the squares that each get one candidate plant per grass type, in game units
@@ -694,7 +694,7 @@ struct Args {
     #[arg(long, default_value_t = 80.0)]
     grass_min_size: f32,
     /// World units per terrain texture repeat (the game's is 256 [observed;
-    /// docs/spec-notes/world.md Â§3 "Texture repeat"]).
+    /// docs/spec-notes/world.md §3 "Texture repeat"]).
     #[arg(long, default_value_t = 256.0)]
     terrain_tile: f32,
     /// Draw and collide the landscape on its stored triangles, not smoothed (#2149,
@@ -723,7 +723,7 @@ struct Args {
     #[cfg_attr(any(target_os = "android", test), arg(default_value_if("android_player_start", "true", "borderless")))]
     window: window_mode::WindowChoice,
     /// The game's field-of-view setting in degrees (fDefaultFOV, default 75): the horizontal
-    /// angle at 4:3; other aspects keep its vertical angle, so 16:9 is wider (75 â†’ 91.3Â°
+    /// angle at 4:3; other aspects keep its vertical angle, so 16:9 is wider (75 → 91.3°
     /// horizontal) [hypothesis; docs/spec-notes/camera.md].
     #[arg(long, default_value_t = 75.0)]
     fov: f32,
@@ -743,7 +743,7 @@ struct Args {
     /// With --screenshot: also write the lab's frame document (fnv.frame/1) here.
     #[arg(long, requires = "screenshot")]
     frame_json: Option<PathBuf>,
-    /// Multiplier on every light's brightness (LIGH colour Ã— fade; 1 = as stored).
+    /// Multiplier on every light's brightness (LIGH colour × fade; 1 = as stored).
     #[arg(long, default_value_t = 1.0)]
     light_scale: f32,
     /// Test aid: fly forward at this speed (game units per second).
@@ -974,16 +974,16 @@ struct Args {
     #[arg(long)]
     no_facegen: bool,
     /// Tint NPCs' skin and shape their faces from their own FaceGen values alone, without
-    /// adding their race's, for comparisons (docs/spec-notes/actors.md Â§4.2, Â§4.3).
+    /// adding their race's, for comparisons (docs/spec-notes/actors.md §4.2, §4.3).
     #[arg(long)]
     no_race_facegen: bool,
     /// Test aid: draw the actors that are not enabled at the start of a game (they are
-    /// spawned hidden until a script enables them; docs/spec-notes/actors.md Â§11), e.g.
+    /// spawned hidden until a script enables them; docs/spec-notes/actors.md §11), e.g.
     /// to look at Joe Cobb in the saloon.
     #[arg(long)]
     show_disabled_actors: bool,
     /// How NPCs are posed: the skeleton's idle clip in a loop (the default), or the
-    /// frozen bind pose (docs/spec-notes/actors.md Â§7).
+    /// frozen bind pose (docs/spec-notes/actors.md §7).
     #[arg(long, value_enum, default_value_t = actors::ActorPose::Idle)]
     actor_pose: actors::ActorPose,
     /// Test aid with --actor-pose idle: hold every NPC at this clip time (seconds); with
@@ -992,19 +992,19 @@ struct Args {
     actor_pose_time: Option<f32>,
     /// Test aid: NPCs walk a fixed script along their forward axis at this speed (units
     /// per second): out, stop, turn, back, and a backward leg (docs/spec-notes/actors.md
-    /// Â§8.4). Needs --actor-pose idle.
+    /// §8.4). Needs --actor-pose idle.
     #[arg(long)]
     actor_walk_test: Option<f32>,
     /// How NPCs' weapons are shown: holstered (the default), drawn, or not at all
-    /// (docs/spec-notes/actors.md Â§9). Needs --actor-pose idle.
+    /// (docs/spec-notes/actors.md §9). Needs --actor-pose idle.
     #[arg(long, value_enum, default_value_t = weapons::WeaponMode::Holstered)]
     actor_weapons: weapons::WeaponMode,
     /// Test aid: armed NPCs draw and holster their weapon, each state held this many
-    /// seconds (docs/spec-notes/actors.md Â§9.4).
+    /// seconds (docs/spec-notes/actors.md §9.4).
     #[arg(long)]
     actor_weapon_test: Option<f32>,
     /// Test aid: standing NPCs within this distance of the camera (game units) turn on
-    /// the spot to face it, playing their turn clips (docs/spec-notes/actors.md Â§8.9).
+    /// the spot to face it, playing their turn clips (docs/spec-notes/actors.md §8.9).
     /// Needs --actor-pose idle; not for --npc-travel travellers.
     #[arg(long, conflicts_with = "actor_walk_test")]
     actor_turn_test: Option<f32>,
@@ -1017,7 +1017,7 @@ struct Args {
     auto_walk: f32,
     /// An NPC walks to a target over the navmesh: "ACTOR=TARGET", each a placed
     /// reference (Editor ID or FormID) or the target as "x,y,z" (repeatable;
-    /// docs/design/navmesh.md Â§5); "ACTOR@x,y,z=TARGET" sets the actor off from x,y,z
+    /// docs/design/navmesh.md §5); "ACTOR@x,y,z=TARGET" sets the actor off from x,y,z
     /// in its own space.
     #[arg(long)]
     npc_travel: Vec<String>,
@@ -1105,7 +1105,7 @@ struct Args {
     /// NPCs that live by their AI packages: placed actors (Editor ID or FormID, comma
     /// separated or repeated), or `all` for every actor and creature of the cells
     /// loaded around the camera, choose their package by the hour and walk to where it
-    /// sends them (docs/design/actor-behaviour.md Â§5.4). Their clock starts at --hour
+    /// sends them (docs/design/actor-behaviour.md §5.4). Their clock starts at --hour
     /// and runs at --time-scale, or at --npc-timescale when the sky stands still. With
     /// --play the choice uses the game's own state (quests, scripts), and `all` is the
     /// default (see --no-npc-packages).
@@ -1238,7 +1238,7 @@ struct Args {
     #[arg(long)]
     no_lip: bool,
     /// With --play: none of the engine's own blinking or eye movement on faces, between
-    /// lines and during them (docs/spec-notes/lipsync.md Â§5.3).
+    /// lines and during them (docs/spec-notes/lipsync.md §5.3).
     #[arg(long)]
     no_face_idle: bool,
     /// With --play: what an open menu holds (the dialogue screen, inventory, container,
@@ -1340,11 +1340,11 @@ struct Args {
     #[arg(long, requires = "play")]
     scope_3d: bool,
     /// Do not turn actors' heads to the player and to NPCs near them (head_look.rs,
-    /// docs/spec-notes/actors.md Â§12).
+    /// docs/spec-notes/actors.md §12).
     #[arg(long)]
     no_head_tracking: bool,
     /// Do not put actors' feet on the ground under them (slopes, steps): the legs play
-    /// the animation as it is (foot_ik.rs, docs/spec-notes/actors.md Â§13).
+    /// the animation as it is (foot_ik.rs, docs/spec-notes/actors.md §13).
     #[arg(long)]
     no_foot_ik: bool,
     /// NPC diagonal movement: an NPC going at an angle while it faces its target turns its
@@ -1365,7 +1365,7 @@ struct Args {
     #[arg(long, allow_hyphen_values = true, conflicts_with = "no_head_tracking")]
     head_track_point: Option<String>,
     /// With --play: in a conversation, do not turn the actor to the player nor the
-    /// player's view to the actor (docs/design/dialogue-play.md Â§8).
+    /// player's view to the actor (docs/design/dialogue-play.md §8).
     #[arg(long)]
     no_dialogue_look: bool,
     /// With --play: in a conversation, bring the view back onto the actor each time the
@@ -1378,13 +1378,13 @@ struct Args {
     #[arg(long, hide = true)]
     no_dialogue_recentre: bool,
     /// With --play: in a conversation, do not narrow the view onto the speaker nor blur
-    /// what is behind them (docs/design/dialogue-play.md Â§8.8).
+    /// what is behind them (docs/design/dialogue-play.md §8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
     /// With --play: in a conversation's close-up the player may circle the speaker and pull
     /// back (the right mouse button with the mouse and the wheel, the right stick, Page Up /
     /// Page Down); the camera comes back onto the close-up when it ends. Off by default
-    /// (#6623, docs/design/dialogue-play.md Â§8.9).
+    /// (#6623, docs/design/dialogue-play.md §8.9).
     #[arg(long)]
     dialogue_free_camera: bool,
 }
@@ -1931,7 +1931,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 archives.len(),
                 if listed { "are not ticked in the profile's archive list, so not mounted" } else { "cannot be mounted: the profile names no archive list" },
                 shown.join(", "),
-                if archives.len() > shown.len() { ", â€¦" } else { "" }
+                if archives.len() > shown.len() { ", …" } else { "" }
             );
         }
     }
@@ -2667,7 +2667,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // never mix the two; the page's row changes the next start's.
     let authored = settings::authored_after_ini(graphics.authored_materials, start_given.as_ref());
     nvf_assets::authored::set_enabled(authored);
-    // Physical PBR lighting (graphics-enhanced.md Â§3.25): the run's state by the same rule,
+    // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
     // With or without a material pack (settings.rs `physical_pbr_start`); the start line says
     // which, the pack looked for only when the run asks for Physical lighting.
@@ -2713,7 +2713,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // (reflection_sky.rs `run_switch`, the predicate its `decide` asks too; #5131).
     // The mount's set index is then built here, before the log is set up, so its line is
     // logged at the start in its place.
-    // The row is a list since #6035 (Off, Sky and room, Scene: graphics-enhanced.md Â§8.9);
+    // The row is a list since #6035 (Off, Sky and room, Scene: graphics-enhanced.md §8.9);
     // every rule below that asks for it on takes Sky and room and Scene alike.
     let reflection_choice = settings::reflections_after_ini(graphics.reflections(), start_given.as_ref());
     let reflections = reflection_choice != graphics::Reflections::Off;
@@ -2933,7 +2933,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Its solid cores of blended shapes (most only while the light is drawn).
     .add_plugins(solid_cores::SolidCoresPlugin)
     // The sun visibility factor: cloud and terrain shadows on the sun (off until a producer sets it).
-    // Physical lighting's image-based light from the sky (graphics-enhanced.md Â§3.25); idle
+    // Physical lighting's image-based light from the sky (graphics-enhanced.md §3.25); idle
     // without the row.
     .add_plugins(physical_ibl::PhysicalIblPlugin)
     .add_plugins((tone_presets::TonePresetsPlugin, lut::PresetLutPlugin))
@@ -4158,7 +4158,7 @@ fn install_code_mods(
             .unwrap_or_default();
         if let Some(home) = fnv_install::EngineHome::user() {
             bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
-            // Compiled code kept between starts (docs/design/code-mods.md Â§6.1, #6194): the
+            // Compiled code kept between starts (docs/design/code-mods.md §6.1, #6194): the
             // entries in `<cache>/codemods/`, their key in `<home>/keys/`, outside the cache.
             launch.set_compile_cache(home.cache(), home.root.join("keys"));
         }

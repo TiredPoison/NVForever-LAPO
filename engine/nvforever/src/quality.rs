@@ -164,7 +164,7 @@ pub const OWN: [(&str, &str, &str); 5] = [
 /// High (its file's rows, read as for the others, so no value of the file is here) with the
 /// two additions of NVForever that cost the most on the Deck's GPU turned off, as the
 /// original draws: no sun shadows (the original casts none from the world, docs/spec-notes/
-/// world.md Â§6) and no smooth terrain (not in the original, [`OWN`]). Offered only while
+/// world.md §6) and no smooth terrain (not in the original, [`OWN`]). Offered only while
 /// High is: it is made from High's file.
 pub const STEAM_DECK: &str = "Steam Deck";
 
@@ -233,14 +233,14 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 /// `Free` in the Enhanced look, so taking a tier sets the files' rows and NVForever's own
 /// rows ([`Entry::Files`]) as before the table and leaves every other row as it is. The
 /// table, the every-row test and the lowering ([`apply_preset`]) are in place so that slice 2
-/// changes only values; the caps slice 2 is to weigh are beside each line ("Slice 2: â€¦"),
+/// changes only values; the caps slice 2 is to weigh are beside each line ("Slice 2: …"),
 /// chosen thus [design]:
 /// - **High and Very High limit nothing**: they do what they did before the table.
 /// - **Low, Medium and Steam Deck** cap a row at the value a fresh install has in that look
 ///   (today's default) where its cost is not measured; rows off in both looks (the
 ///   experimental additions) are therefore off at those tiers.
 /// - **Below the default** only where the cost is measured on more than one machine class:
-///   the GTX 1050 at 1920x1080 (docs/design/frame-rate-audit.md Â§14, #4949) and the Radeon
+///   the GTX 1050 at 1920x1080 (docs/design/frame-rate-audit.md §14, #4949) and the Radeon
 ///   780M at 1280x800 (#5229's sweep, posted on #5197 2026-12-10, whose RTX 4080 runs
 ///   separate few rows) [observed: both]. Two rows: the full-detail ring and ambient
 ///   occlusion at Low and Steam Deck.

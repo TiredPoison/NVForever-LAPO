@@ -183,7 +183,7 @@ pub const NVF_FEATURES_KEYS: [&str; 32] = [
 ];
 
 /// Every named row's tab and category, in the order the page shows them [design: the
-/// owner's menu overhaul, 2026-11-15, tab by tab; docs/design/settings-page.md Â§2]. A key
+/// owner's menu overhaul, 2026-11-15, tab by tab; docs/design/settings-page.md §2]. A key
 /// not registered in a run is left out (`resolve_layout`), so rows of features still to
 /// come (the movement rows, #1892's tweaks) can have their place already. The Tweaks tab's
 /// groups come in the plugin's order: Gameplay, Combat, Quality of Life, HUD, Menus,
@@ -268,7 +268,7 @@ pub const SECTIONS: &[Section] = &[
     section("Audio", Some("Volume"), &["volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio"]),
     section("Audio", Some("Sound"), &["music", "voice", "reverb", "voice-reverb", "sound-occlusion"]),
     // Hold time, Double-tap window and Combo window: the controller's binding kinds
-    // (controller.md Â§2a).
+    // (controller.md §2a).
     section("Controls", Some("Input"), &["controls:device", "button-style", "controls:automatic-input", "controls:rumble", "controls:hold-time", "controls:double-tap", "controls:combo-window"]),
     section("Controls", Some("Look"), &["controls:invert", "controls:sensitivity", "controls:vertical", "controls:aim-pixel-velocity", "controls:aim-sensitivity"]),
     section("Controls", Some("Aim Assist"), &["aim-assist", "aim-slowdown", "aim-lock"]),
@@ -311,7 +311,7 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Rest",
             "controls:bind:Toggle POV",
             "controls:padbind:Orbit Camera",
-            // NVForever's own, greyed while its Gameplay â€º Camera switch is off (#6536).
+            // NVForever's own, greyed while its Gameplay › Camera switch is off (#6536).
             "controls:bind:Vanity Camera",
             "controls:bind:QuickSave",
             "controls:bind:QuickLoad",
@@ -385,7 +385,7 @@ pub const SECTIONS: &[Section] = &[
     section("Graphics", Some("Advanced Weather"), &["advanced-weather", "actor-droplets", "actor-streams", "pipboy-droplets", "cloud-lightning", "local-wind", "ground-effects", "fog-scatter", "weather-audio-volume"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
     section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "texture-size", "texture-streaming", "anisotropic", "authored-materials", "authored-reflections", "screen-space-reflections", "screen-space-reflections-reach", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
-    // Co-op: its switch, its networking (docs/design/coop-networking.md Â§10), then what only
+    // Co-op: its switch, its networking (docs/design/coop-networking.md §10), then what only
     // a co-op game uses: the name tags (their switch first, its two distances right after),
     // the voice rows, then who can skip scenes (#6009: the host's choice applies to its
     // session) (the host's other lobby choices are rows of the Lobby menu, not here).
@@ -1505,7 +1505,7 @@ pub fn shown_with(key: &str) -> Option<Rule> {
     SHOWN_WITH.iter().find(|(k, _, _)| *k == key).map(|(_, parent, choices)| Rule { parent, choices, why: "" })
 }
 
-/// The Global Toggle's row (NVF Features â€º Advanced Movement).
+/// The Global Toggle's row (NVF Features › Advanced Movement).
 pub const GLOBAL_TOGGLE_KEY: &str = "advanced-movement";
 
 /// The rows the Global Toggle switched off too until they went by their own switches alone
