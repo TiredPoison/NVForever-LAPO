@@ -1,4 +1,4 @@
-//! Effects the ground itself asks for: low mist, blown dust and insects, each a rule over the
+//! Effects the ground itself asks for: low mist, blown dust, insects and litter, each a rule over the
 //! ground probes (ground_probe.rs) and the shared weather and wind, with no place scripted by
 //! hand (the Advanced weather row `ground-effects`, `weather_options::Choice::GroundEffects`).
 //!
@@ -16,7 +16,11 @@
 //!     ground exactly as every other dust is (dust_wet.rs `curve`), none while rain or snow
 //!     falls, none under water, little at a water's edge.
 //!   - *Insects* ([`insect_target`]): over growth and at a water's edge, on a day with the sun
-//!     up, in calm dry air. (The engine has no temperature: the sun's height stands for warmth.)
+//!     up, in calm dry air, open to the sky. (The engine has no temperature: the sun's height
+//!     stands for warmth.)
+//!   - *Litter* ([`litter_target`]): leaves and flecks lifted off growth, a little off soil and
+//!     paving, when the wind with its gust is up; held down by wet ground and by a heavy fall,
+//!     less under cover, none under water.
 //! - **Smooth and hysteretic** ([`Eased`], [`LAWS`]): each probe holds a strength per effect. A
 //!   rule's value switches the effect on above one threshold and off below a lower one, and the
 //!   strength goes towards it (or to 0 while off) by an exact exponential over the probe's own
@@ -34,15 +38,16 @@
 //!     its mist on water and flat low ground and its dust on the ground under each froxel, lit by
 //!     the sun and the lamps; the probes say how much there is here and now. Without that medium
 //!     nothing is drawn. medium_air_local.rs `collect_air_local_lights` makes the two calls.
-//!   - Insects have no draw path yet: the rule and the strengths are kept, and [`GroundFx::sites`]
-//!     gives the places for an emitter to come.
+//!   - Insects, litter and the sand that skates where dust blows are small sprites at the
+//!     probes' own places: ground_spawn.rs reads [`GroundFx::sites`] (the sand takes the dust's
+//!     strengths: its rule is the dust's).
 //!   - Rain splashes are rain_impacts.rs's, on the GPU; nothing is added to them here.
 //! - **Intensity** ([`intensity`], [`set_intensity`]): one gain over what is drawn, 0..2, 1 at
 //!   the start. No settings row stores it yet; `NVF_GROUND_FX=<number>` sets it for a run.
 //! - **Off** (the row or Advanced weather off, `NVF_GROUND_FX=0`): the strengths are zeroed and
 //!   the storage dropped once, then nothing a frame; the air's two functions return what they
 //!   were given, bit for bit.
-//! - **Cost** [counted, not measured]: a frame steps 72 probes (three rules, three `exp` and one
+//! - **Cost** [counted, not measured]: a frame steps 72 probes (four rules, four `exp` and one
 //!   gust lookup each) and weighs 128; about 6 KB held in one box, nothing allocated per frame.
 //!
 //! Test aid: `NVF_GROUND_FX=0|off`, `log` (a line when a strength moves by a tenth), or a number
@@ -64,9 +69,10 @@ pub enum Effect {
     Mist,
     Dust,
     Insects,
+    Litter,
 }
 
-pub const EFFECTS: usize = 3;
+pub const EFFECTS: usize = 4;
 
 /// The weather the rules read, the same for every probe.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -118,6 +124,18 @@ pub const INSECT_WET_FROM: f32 = 0.05;
 pub const INSECT_WET_GONE: f32 = 0.3;
 /// A water's edge draws this share of what growth draws.
 pub const INSECT_AT_WATER: f32 = 0.6;
+/// Litter lifts from the first wind (the strength times the gust's share, as the dust's), whole
+/// at the second [design: a little before the dust, as a leaf is lighter than sand].
+pub const LITTER_WIND_FROM: f32 = 0.18;
+pub const LITTER_WIND_FULL: f32 = 0.55;
+/// Ground wetter than the first moisture holds its litter down, all of it from the second.
+pub const LITTER_WET_FROM: f32 = 0.15;
+pub const LITTER_WET_GONE: f32 = 0.6;
+/// A fall heavier than the first beats litter down, the second all of it.
+pub const LITTER_FALL_FROM: f32 = 0.2;
+pub const LITTER_FALL_GONE: f32 = 0.7;
+/// The share of its litter a place under a roof still gives (the wind reaches in a little).
+pub const LITTER_UNDER_COVER: f32 = 0.3;
 
 fn unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
@@ -181,7 +199,32 @@ pub fn insect_target(r: &Reading, air: &Air) -> f32 {
     let warm = smoothstep(INSECT_SUN_FROM, INSECT_SUN_FULL, degrees(air.sun_elevation));
     let calm = 1.0 - smoothstep(INSECT_CALM_TO, INSECT_CALM_GONE, unit(air.wind));
     let dry = (1.0 - smoothstep(INSECT_WET_FROM, INSECT_WET_GONE, unit(r.wet))) * (1.0 - smoothstep(0.0, DUST_FALL_GONE, unit(air.fall)));
-    unit(place * warm * calm * dry)
+    unit(place * warm * calm * dry * unit(r.open))
+}
+
+/// The share of litter a kind of ground gives the wind [design: leaves off growth, a little off
+/// soil, scraps off paving].
+pub fn litter_share(kind: GroundKind) -> f32 {
+    match kind {
+        GroundKind::Grass => 1.0,
+        GroundKind::Dirt => 0.35,
+        GroundKind::Road => 0.15,
+        GroundKind::Sand | GroundKind::Rock | GroundKind::Other => 0.0,
+    }
+}
+
+/// How much blown litter the place asks for, 0..1, with the wind's `gust` there (as
+/// [`dust_target`]'s) (module notes).
+pub fn litter_target(r: &Reading, air: &Air, gust: f32) -> f32 {
+    if r.depth() > 0.0 {
+        return 0.0;
+    }
+    let blow = unit(air.wind) * (DUST_GUST_BASE + DUST_GUST_GAIN * unit(gust));
+    let wind = smoothstep(LITTER_WIND_FROM, LITTER_WIND_FULL, blow);
+    let loose = 1.0 - smoothstep(LITTER_WET_FROM, LITTER_WET_GONE, unit(r.wet));
+    let sky = 1.0 - smoothstep(LITTER_FALL_FROM, LITTER_FALL_GONE, unit(air.fall));
+    let reached = LITTER_UNDER_COVER + (1.0 - LITTER_UNDER_COVER) * unit(r.open);
+    unit(litter_share(r.kind) * wind * loose * sky * reached)
 }
 
 /// Every rule at a place; all 0 with the row off (`on` false).
@@ -189,7 +232,7 @@ pub fn targets(on: bool, r: &Reading, air: &Air, gust: f32) -> [f32; EFFECTS] {
     if !on {
         return [0.0; EFFECTS];
     }
-    [mist_target(r, air), dust_target(r, air, gust), insect_target(r, air)]
+    [mist_target(r, air), dust_target(r, air, gust), insect_target(r, air), litter_target(r, air, gust)]
 }
 
 /// How an effect's strength follows its rule: on from `on`, off again under `off`, towards its
@@ -203,11 +246,13 @@ pub struct Law {
 }
 
 /// The effects' laws [design, start values: mist gathers and lifts over most of a minute, dust
-/// comes with a gust in seconds and hangs a little longer, insects come and go in between].
+/// comes with a gust in seconds and hangs a little longer, insects come and go in between, litter
+/// rises with a gust as the dust does and takes a little longer to settle].
 pub const LAWS: [Law; EFFECTS] = [
     Law { on: 0.3, off: 0.15, rise: 45.0, fall: 30.0 },
     Law { on: 0.25, off: 0.12, rise: 2.5, fall: 6.0 },
     Law { on: 0.35, off: 0.2, rise: 20.0, fall: 10.0 },
+    Law { on: 0.25, off: 0.12, rise: 3.0, fall: 8.0 },
 ];
 
 /// One effect's strength at one probe (module notes: smooth and hysteretic).
@@ -256,8 +301,9 @@ impl Eased {
 /// eight times a second at 60 frames].
 pub const FAR_PER_FRAME: usize = 8;
 /// How far from the camera a probe still counts for what is drawn, per effect, units; a probe
-/// counts whole up to [`REACH_WHOLE`] of it [design: mist is seen from afar, insects only close].
-pub const REACH: [f32; EFFECTS] = [2600.0, 1800.0, 700.0];
+/// counts whole up to [`REACH_WHOLE`] of it [design: mist is seen from afar, insects and litter
+/// only close].
+pub const REACH: [f32; EFFECTS] = [2600.0, 1800.0, 700.0, 900.0];
 pub const REACH_WHOLE: f32 = 0.3;
 /// A longer frame counts as this many seconds for the easing [design: a hitch is no jump].
 pub const LONGEST_STEP: f32 = 1.0;
@@ -382,7 +428,7 @@ impl GroundFx {
     }
 
     /// The places that ask for `effect` now (strength above 0), from the probes they were eased
-    /// on. **The seam for emitters**: nothing reads it yet.
+    /// on. **The seam for emitters**: ground_spawn.rs reads it.
     pub fn sites<'a>(&'a self, probes: &'a GroundProbes, effect: Effect) -> impl Iterator<Item = Site> + 'a {
         let k = effect as usize;
         let both = self.field.as_deref().zip(probes.field());
@@ -530,7 +576,7 @@ pub fn update_fx(
         let tenths = strengths.map(|s| (s * 10.0).round() as i32);
         if fx.told != Some(tenths) {
             fx.told = Some(tenths);
-            info!("ground fx: mist {:.2}, dust {:.2}, insects {:.2} (wind {:.2}, sun {:.0} deg, fall {:.2})", strengths[0], strengths[1], strengths[2], air.wind, air.sun_elevation, air.fall);
+            info!("ground fx: mist {:.2}, dust {:.2}, insects {:.2}, litter {:.2} (wind {:.2}, sun {:.0} deg, fall {:.2})", strengths[0], strengths[1], strengths[2], strengths[3], air.wind, air.sun_elevation, air.fall);
         }
     }
 }
@@ -639,6 +685,38 @@ mod tests {
         assert_eq!(insect_target(&Reading { kind: GroundKind::Rock, ..Reading::NONE }, &CALM_NOON), 0.0);
         let at_water = insect_target(&Reading { kind: GroundKind::Rock, ..shore() }, &CALM_NOON);
         assert!((at_water - INSECT_AT_WATER).abs() < 1e-5);
+        // None under cover.
+        assert_eq!(insect_target(&Reading { open: 0.0, ..meadow() }, &CALM_NOON), 0.0);
+    }
+
+    #[test]
+    fn litter_needs_growth_or_soil_and_wind_and_wet_ground_holds_it() {
+        assert!(litter_target(&meadow(), &WINDY_NOON, 0.5) > 0.95);
+        // No wind, no litter; a gust lifts what a lull does not.
+        assert_eq!(litter_target(&meadow(), &CALM_NOON, 1.0), 0.0);
+        let breeze = Air { wind: 0.25, ..CALM_NOON };
+        assert_eq!(litter_target(&meadow(), &breeze, 0.0), 0.0);
+        assert!(litter_target(&meadow(), &breeze, 1.0) > 0.1);
+        // By the ground: growth over soil over paving; none from sand, rock, metal or wood.
+        let by = |kind| litter_target(&Reading { kind, ..Reading::NONE }, &WINDY_NOON, 0.5);
+        assert!(by(GroundKind::Grass) > by(GroundKind::Dirt) && by(GroundKind::Dirt) > by(GroundKind::Road) && by(GroundKind::Road) > 0.0);
+        for kind in [GroundKind::Sand, GroundKind::Rock, GroundKind::Other] {
+            assert_eq!(by(kind), 0.0, "{kind:?}");
+        }
+        // Wet ground and a heavy fall hold it down; a roof keeps most of the wind off; none
+        // under water. Night makes no difference.
+        assert_eq!(litter_target(&Reading { wet: 0.7, ..meadow() }, &WINDY_NOON, 0.5), 0.0);
+        assert_eq!(litter_target(&meadow(), &Air { fall: 0.8, ..WINDY_NOON }, 0.5), 0.0);
+        let covered = litter_target(&Reading { open: 0.0, ..meadow() }, &WINDY_NOON, 0.5);
+        assert!((covered - LITTER_UNDER_COVER * litter_target(&meadow(), &WINDY_NOON, 0.5)).abs() < 1e-5);
+        assert_eq!(litter_target(&Reading { ground: -20.0, water: Some(0.0), margin: 1.0, ..meadow() }, &WINDY_NOON, 0.5), 0.0);
+        assert_eq!(litter_target(&meadow(), &Air { sun_elevation: -20.0, ..WINDY_NOON }, 0.5), litter_target(&meadow(), &WINDY_NOON, 0.5));
+        let mut last = 0.0;
+        for k in 0..=100 {
+            let l = litter_target(&meadow(), &Air { wind: k as f32 / 100.0, ..CALM_NOON }, 0.5);
+            assert!(l >= last - 1e-6, "never less litter in more wind");
+            last = l;
+        }
     }
 
     #[test]
@@ -646,7 +724,7 @@ mod tests {
         for r in [shore(), hollow(), sand(), meadow()] {
             for air in [CALM_NIGHT, CALM_NOON, WINDY_NOON] {
                 assert_eq!(targets(false, &r, &air, 1.0), [0.0; EFFECTS]);
-                assert_eq!(targets(true, &r, &air, 0.5), [mist_target(&r, &air), dust_target(&r, &air, 0.5), insect_target(&r, &air)]);
+                assert_eq!(targets(true, &r, &air, 0.5), [mist_target(&r, &air), dust_target(&r, &air, 0.5), insect_target(&r, &air), litter_target(&r, &air, 0.5)]);
             }
         }
         let wild = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0, 0.5, 1.0e30];

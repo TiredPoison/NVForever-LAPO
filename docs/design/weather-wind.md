@@ -410,7 +410,13 @@ water, overhead cover (the rain's cover grid, which then refreshes its roof tops
 wetness; it casts no ray of its own. `ground_fx.rs` turns the readings into strengths for mist (hollows, water, calm and humid
 air), blown dust (dry open soil in wind) and insects (by plants), each with a two-threshold gate and exponential easing, weighed
 by distance. Mist and dust thicken the local air medium's two ground densities (`medium_air_local.rs`), so they draw only with
-Volumetric light under Physical lighting. Insects are a rule and a list of sites: nothing draws them yet. Rain splashes stay
+Volumetric light under Physical lighting. `ground_spawn.rs` draws the rest at the probes' sites in one instanced draw of procedural sprites, with no texture and no
+per-sprite simulation (motion is worked out in the vertex shader from the site, its seed, the time and the wind): insects over
+plants on warm calm days, leaf litter lifted from vegetated ground in wind, and sand streaks along dry bare ground, each turned
+and carried by the weather's wind and the local gusts; at most 2048 sprites, fewer with distance [design, our own; a public
+commentary on Alan Wake 2 describes ground triggers that read the ground and its material over time and spawn such effects
+turned to the wind, with no method given]. A sprite stands on the probe's centre height, so it can float or sink on a slope.
+Rain splashes stay
 `rain_impacts.rs`'s. Row off: the storage is dropped and the densities are their inputs, bit for bit [design, NVForever's own:
 no first-hand description of another game's probe system was read].
 
@@ -439,7 +445,7 @@ multiple light scattering" and gives no method, so the method here is ours].
 `NVF_RAIN_IMPACTS=0|count`; `NVF_RAIN_WET=0|full` (full starts soaked), and a view of its parts
 `class`, `film`, `water`, `reflect` (joined by commas); `NVF_RAIN_LIGHT=0`, `NVF_RAIN_LIGHT_LOG=1`;
 `NVF_GEAR_WET=0|full|<0-1>`; `NVF_ACTOR_WET=0|full|<0-1>`; `NVF_VEG_WET=0|full`,
-`NVF_VEG_DROPS=1`; `NVF_RAIN_RUNOFF=0|log`; `NVF_DUST_WET=0|log`; `NVF_STORM_FRONT=0`; `NVF_BOLT=0|always|log`; `NVF_AIR_MOISTURE=0|full|mist`; `NVF_WEATHER_AUDIO=0|log`; `NVF_GROUND_PROBES=log`; `NVF_GROUND_FX=0|log|<gain>`. Five
+`NVF_VEG_DROPS=1`; `NVF_RAIN_RUNOFF=0|log`; `NVF_DUST_WET=0|log`; `NVF_STORM_FRONT=0`; `NVF_BOLT=0|always|log`; `NVF_AIR_MOISTURE=0|full|mist`; `NVF_WEATHER_AUDIO=0|log`; `NVF_GROUND_PROBES=log`; `NVF_GROUND_FX=0|log|<gain>`; `NVF_GROUND_SPAWN=0|log`. Five
 strengths to compare at: 0, 0.1, 0.2, 0.5, 1.
 
 ## 7. Sources
