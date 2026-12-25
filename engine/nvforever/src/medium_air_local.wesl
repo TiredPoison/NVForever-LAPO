@@ -18,8 +18,7 @@
 //
 // The ground dust's noise, height fall-off, phase, colour and near fade (the mist shares the
 // fade, the noise and the phase) live in ground_dust.wesl, shared with a later near pass (#7083).
-
-import nvforever::ground_dust::{haze_phase, haze_wisps, ground_dust_density, ground_dust_colour, ground_dust_grid_weight};
+import nvforever::ground_dust::{haze_phase, haze_wisps, ground_dust_density, ground_dust_colour, ground_dust_grid_weight, fog_wide_phases, fog_sun_depth, fog_sun_phase, fog_ambient_lift};
 
 struct AirUniform {
     world_from_view: mat4x4<f32>,
@@ -54,7 +53,7 @@ struct AirLocalLight {
 }
 
 struct AirLocalLights {
-    // x: light count (0..=32); y: local-light scattering sigma_s; z: local max dist; w: unused
+    // x: light count (0..=32); y: local-light scattering sigma_s; z: local max dist; w: Thick fog (1 on, 0 off)
     header: vec4<f32>,
     // x: Mojave ground dust sigma_t (per world unit); y: dawn/dusk valley/water mist sigma_t;
     // z: worldspace water elevation (Bevy Y; < -1e19 when none); w: max haze distance (world units)
@@ -237,6 +236,13 @@ fn air_local(@builtin(global_invocation_id) id: vec3<u32>) {
     let local_boost = max(local_lights.haze_sun.w, 1.0);
     let sun_rgb = local_lights.haze_sun.rgb;
     let amb_rgb = local_lights.haze_ambient.rgb;
+    // Thick fog (the row "fog-scatter", ground_dust.wesl): the wider octaves' phases, the same
+    // for the whole column. Off, nothing below reads them.
+    let fog_thick = local_lights.header.w > 0.5;
+    var fog_wide = vec2<f32>(0.0);
+    if fog_thick {
+        fog_wide = fog_wide_phases(dot(ray_dir, l_dir));
+    }
 
     var accum = vec3<f32>(0.0);
     var trans = 1.0;
@@ -308,8 +314,15 @@ fn air_local(@builtin(global_invocation_id) id: vec3<u32>) {
                     if total_rho > 1e-8 {
                         let cloud_vis = sample_cloud_haze(p, l_dir);
                         let t_vis = terr.y;
-                        let sun_lit = sun_rgb * (phase_h * t_vis * cloud_vis);
-                        let amb_lit = amb_rgb * mix(0.65, 1.0, cloud_vis);
+                        var sun_lit = sun_rgb * (phase_h * t_vis * cloud_vis);
+                        var amb_lit = amb_rgb * mix(0.65, 1.0, cloud_vis);
+                        if fog_thick {
+                            // The sun through the haze's own depth above the sample, by octave,
+                            // and the ambient lifted by the light bounced about inside.
+                            let tau = fog_sun_depth(dust_rho, mist_rho, dust_h_scale, mist_h_scale, l_dir.y);
+                            sun_lit = sun_rgb * (fog_sun_phase(phase_h, fog_wide, tau) * t_vis * cloud_vis);
+                            amb_lit = amb_lit * fog_ambient_lift(tau);
+                        }
                         let dust_col = ground_dust_colour(sun_lit, amb_lit);
                         let mist_col = sun_lit * 0.82 + amb_lit * 0.88;
                         let scatter_col = (dust_col * dust_rho + mist_col * mist_rho) / total_rho;

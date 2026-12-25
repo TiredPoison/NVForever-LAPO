@@ -382,7 +382,7 @@ pub const SECTIONS: &[Section] = &[
     section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "cloud-height", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "legacy-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
     // Advanced weather (an experiment, off on a fresh install) and what only it draws or sounds:
     // its switch first, then its own rows, greyed while it is off (`NEEDS`).
-    section("Graphics", Some("Advanced Weather"), &["advanced-weather", "actor-droplets", "actor-streams", "pipboy-droplets", "cloud-lightning", "local-wind", "ground-effects", "weather-audio-volume"]),
+    section("Graphics", Some("Advanced Weather"), &["advanced-weather", "actor-droplets", "actor-streams", "pipboy-droplets", "cloud-lightning", "local-wind", "ground-effects", "fog-scatter", "weather-audio-volume"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
     section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "texture-size", "texture-streaming", "anisotropic", "authored-materials", "authored-reflections", "screen-space-reflections", "screen-space-reflections-reach", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
     // Co-op: its switch, its networking (docs/design/coop-networking.md Â§10), then what only
@@ -1261,6 +1261,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("cloud-lightning", "advanced-weather", "Needs Advanced Weather."),
     ("local-wind", "advanced-weather", "Needs Advanced Weather."),
     ("ground-effects", "advanced-weather", "Needs Advanced Weather."),
+    ("fog-scatter", "advanced-weather", "Needs Advanced Weather."),
     ("weather-audio-volume", "advanced-weather", "Needs Advanced Weather."),
     // #4727 part B: the cloud base's height moves only the archetype clouds, drawn with
     // Volumetric clouds on under Physical lighting (the game's page also by its own rule,

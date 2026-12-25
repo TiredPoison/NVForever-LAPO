@@ -588,6 +588,7 @@ mod shared_table_tests {
         ("cloud-lightning", "Graphics"),
         ("local-wind", "Graphics"),
         ("ground-effects", "Graphics"),
+        ("fog-scatter", "Graphics"),
         ("weather-audio-volume", "Graphics"),
         ("desert-haze", "Graphics"),
         ("volumetric-clouds", "Graphics"),

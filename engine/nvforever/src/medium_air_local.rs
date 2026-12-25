@@ -135,7 +135,8 @@ pub struct AirLocalLight {
 /// Uniform buffer payload matching `AirLocalLights` in `medium_air_local.wesl`.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct AirLocalLightsUniform {
-    /// x: active light count (0..=32); y: scattering sigma_s; z: max radial distance; w: unused.
+    /// x: active light count (0..=32); y: scattering sigma_s; z: max radial distance;
+    /// w: the Thick fog row ([`fog_scatter_flag`]: 1 on, 0 off).
     pub header: Vec4,
     /// x: Mojave dust sigma_t; y: dawn/dusk valley & water mist sigma_t; z: water height; w: max haze distance.
     pub haze_params: Vec4,
@@ -212,6 +213,17 @@ pub(crate) fn wet_dust_sigma(dust_sigma: f32, dust: f32) -> f32 {
         dust_sigma * dust.clamp(0.0, 1.0)
     } else {
         dust_sigma
+    }
+}
+
+/// The uniform's `header.w` for the Thick fog row (weather_options.rs `Choice::FogScatter`): 1
+/// when the ground mist and dust approximate light scattered more than once (ground_dust.wesl
+/// `fog_sun_phase`), 0 when they draw as they did before the row. The pass tests it once.
+pub(crate) fn fog_scatter_flag(on: bool) -> f32 {
+    if on {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -512,8 +524,10 @@ pub(crate) fn collect_air_local_lights(
         (d.haze_params, d.haze_wind, d.haze_drift, d.haze_sun, d.haze_ambient)
     };
 
+    // The Thick fog row (off, or Advanced weather off: 0, and the haze draws as before the row).
+    let fog_scatter = fog_scatter_flag(crate::weather_options::on(crate::weather_options::Choice::FogScatter));
     let mut uniform = AirLocalLightsUniform {
-        header: Vec4::new(count as f32, sigma_s, LOCAL_LIGHT_MAX_DIST, 0.0),
+        header: Vec4::new(count as f32, sigma_s, LOCAL_LIGHT_MAX_DIST, fog_scatter),
         haze_params,
         haze_wind,
         haze_drift,
@@ -791,7 +805,8 @@ mod tests {
 
     const LOCAL_WGSL: &str = include_str!("medium_air_local.wesl");
     /// The ground dust's module (ground_dust.wesl), which the local pass imports.
-    const GROUND_DUST_IMPORT: &str = "import nvforever::ground_dust::{haze_phase, haze_wisps, ground_dust_density, ground_dust_colour, ground_dust_grid_weight};";
+    const GROUND_DUST_IMPORT: &str =
+        "import nvforever::ground_dust::{haze_phase, haze_wisps, ground_dust_density, ground_dust_colour, ground_dust_grid_weight, fog_wide_phases, fog_sun_depth, fog_sun_phase, fog_ambient_lift};";
 
     /// The local pass as plain WGSL: the ground dust's module (no imports of its own) in its
     /// import's place, as medium_air_grid.rs `grid_variant` links the shared lookups.
@@ -806,6 +821,33 @@ mod tests {
     #[test]
     fn local_froxel_shader_is_valid_wgsl() {
         validate(&local_linked(), "air_local", wgpu::naga::ShaderStage::Compute, "medium_air_local.wesl with ground_dust.wesl");
+    }
+
+    /// The Thick fog row reaches the pass in `header.w`, a slot no other reader has: 0 with the
+    /// row off (and in the uniform's default, which every path that does not run the medium
+    /// uploads), where the pass keeps the sun and ambient terms it had before the row, word
+    /// for word; on, it replaces them inside one test of the flag.
+    #[test]
+    fn the_thick_fog_flag_rides_in_the_headers_spare_slot() {
+        assert_eq!(fog_scatter_flag(false).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(fog_scatter_flag(true), 1.0);
+        assert_eq!(AirLocalLightsUniform::default().header.w, 0.0);
+        let source = LOCAL_WGSL.replace("\r\n", "\n");
+        let has = |line: &str| source.lines().any(|l| l.trim() == line);
+        // The pass reads the header's x, y and z elsewhere, and w only here.
+        assert_eq!(source.matches("local_lights.header.w").count(), 1);
+        assert!(has("let fog_thick = local_lights.header.w > 0.5;"));
+        // The terms from before the row, unchanged, and the row's own in the flag's branch.
+        assert!(has("var sun_lit = sun_rgb * (phase_h * t_vis * cloud_vis);"));
+        assert!(has("var amb_lit = amb_rgb * mix(0.65, 1.0, cloud_vis);"));
+        assert!(source.contains(
+            "                        if fog_thick {\n                            // The sun through the haze's own depth above the sample, by octave,\n                            // and the ambient lifted by the light bounced about inside.\n                            let tau = fog_sun_depth(dust_rho, mist_rho, dust_h_scale, mist_h_scale, l_dir.y);\n                            sun_lit = sun_rgb * (fog_sun_phase(phase_h, fog_wide, tau) * t_vis * cloud_vis);\n                            amb_lit = amb_lit * fog_ambient_lift(tau);\n                        }\n"
+        ));
+        assert_eq!(source.matches("sun_lit = ").count(), 2, "set once before the row's branch and once in it");
+        assert_eq!(source.matches("fog_thick").count(), 3, "defined, then tested once a column and once a sample");
+        // The lamps' phase is its own function, which the row does not reach.
+        assert!(has("let phase = air_local_phase(dot(ray_dir, l_dir_pt));"));
+        assert!(!crate::ground_dust::tests::MODULE.contains("air_local_phase"));
     }
 
     #[test]

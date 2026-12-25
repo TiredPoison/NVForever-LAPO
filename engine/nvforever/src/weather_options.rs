@@ -30,10 +30,13 @@ pub enum Choice {
     /// Mist, dust, splashes and insects placed by the ground about the player
     /// (ground_probe.rs, ground_fx.rs).
     GroundEffects,
+    /// The ground mist and dust in the air scatter the light more than once: thicker, softer,
+    /// lit from within toward the sun (ground_dust.wesl, medium_air_local.wesl).
+    FogScatter,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 5] = [Choice::ActorStreams, Choice::PipboyDroplets, Choice::CloudLightning, Choice::LocalWind, Choice::GroundEffects];
+    pub const ALL: [Choice; 6] = [Choice::ActorStreams, Choice::PipboyDroplets, Choice::CloudLightning, Choice::LocalWind, Choice::GroundEffects, Choice::FogScatter];
 
     /// The row's key (the INI's and the test aid's).
     pub const fn key(self) -> &'static str {
@@ -43,12 +46,13 @@ impl Choice {
             Choice::CloudLightning => "cloud-lightning",
             Choice::LocalWind => "local-wind",
             Choice::GroundEffects => "ground-effects",
+            Choice::FogScatter => "fog-scatter",
         }
     }
 
     fn cell(self) -> &'static AtomicBool {
         // On once Advanced weather is: the parent row is the one switch a player has to find.
-        static CELLS: [AtomicBool; 5] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
+        static CELLS: [AtomicBool; 6] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
         &CELLS[self as usize]
     }
 }

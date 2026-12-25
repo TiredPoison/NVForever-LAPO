@@ -2336,6 +2336,18 @@ its parts and are greyed while it is off ("Needs Advanced Weather.").
 - More: docs/design/weather-wind.md
 - Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
 
+### `fog-scatter`: Thick fog
+
+- On the page: On: ground mist and dust scatter light many times: thicker and softer, glowing
+  toward the sun, dimmer deep inside. Needs Advanced weather and Volumetric light. Not in the
+  original.
+- In full: On: the low mist and blown dust drawn in the air (Volumetric light under Physical
+  lighting) are lit as a thick medium is: light that has bounced about inside reaches the eye
+  from every side, the glow about the sun is wider and softer, and the sun is dimmed on its way
+  through deep mist. No extra pass is drawn. Off: the mist and dust lit once, as before the row.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
 ### `weather-audio-volume`: Weather audio volume
 
 - On the page: How loud rain, wind and thunder are beside the other sounds: 100% is each sound's

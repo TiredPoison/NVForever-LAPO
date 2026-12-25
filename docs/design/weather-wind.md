@@ -7,7 +7,7 @@ weather records drive all of it; nothing is keyed to a plugin or a weather's nam
 All of it is one settings row, **Advanced weather (experimental)** (`advanced-weather`, the first row of the
 Graphics tab's Advanced Weather category; `wind_field::advanced`), off by default in both looks. Its category's other rows
 (`weather_options.rs`) each answer only while it is on and are on by default under it: Droplets on characters, Water streams
-on characters, Droplets on the Pip-Boy screen, Lightning inside clouds, Local gusts, Ground effects, and Weather audio volume
+on characters, Droplets on the Pip-Boy screen, Lightning inside clouds, Local gusts, Ground effects, Thick fog, and Weather audio volume
 (0 to 100%, the rain and wind loops and thunder). The row is read once at the start of a frame (`wind_field::latch`), the first
 frame included. Off draws every part as before there was any of it. A switch while playing takes effect at the
 start of the next frame, for everything in it at once; that frame still knows how the one before
@@ -416,6 +416,21 @@ no first-hand description of another game's probe system was read].
 
 Code Mods: none of these rows has a hook yet; `LocalWind` (a push at a place) and `GroundProbes` (a reading at a place) are
 the seams one would use.
+
+### Thick fog (`ground_dust.wesl`, `medium_air_local.wesl`)
+
+With the **Thick fog** row the local air medium's ground mist and dust approximate light scattered more than once. The sun's
+light in them is the sum of three octaves of their two-lobe phase: each later octave has half the lobe sharpness and half the
+share of the one before, and sees the sun through 0.4 of its optical depth; the shares are normalised to sum to 1. The depth
+toward the sun is an estimate at the sample, not a march: the local extinction times the layer's scale height, over the sine of
+the sun's elevation (floored at 0.1, so at most ten scale heights). Thin haze is at most about 1.19 times as bright as before to
+the side of the sun and about 0.8 times toward it (tested under 1.25 in any direction, and within 5 % over all directions); deep
+haze goes dimmer and flatter, and its ambient light gains up to 35 %. It draws only with Volumetric light under Physical
+lighting, costs three exponentials a haze sample and no pass, texture or binding, and leaves the lamps' halos and the display
+composite as they were. Row off: one test of the uniform's `header.w`, and the terms from before the row [design, NVForever's
+own, every number by eye: summing octaves of single scattering is widely published, e.g. Wrenninge, Kulla and Lundqvist, "Oz:
+The Great and Volumetric", SIGGRAPH 2013; Remedy's public description of Alan Wake 2 says only that its fog "approximates
+multiple light scattering" and gives no method, so the method here is ours].
 
 ## 6. Test aids
 

@@ -2217,10 +2217,10 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
 }
 
 /// The Advanced weather category's own rows beside `advanced-weather` and `actor-droplets`
-/// (weather_options.rs): five switches and the weather's volume, each greyed while Advanced
+/// (weather_options.rs): six switches and the weather's volume, each greyed while Advanced
 /// weather is off (`settings_layout::NEEDS`) and none with a command-line switch. (key, label,
 /// note) [design: NVForever's own].
-pub(crate) const WEATHER_ROWS: [(crate::weather_options::Choice, &str, &str); 5] = [
+pub(crate) const WEATHER_ROWS: [(crate::weather_options::Choice, &str, &str); 6] = [
     (
         crate::weather_options::Choice::ActorStreams,
         "Water streams on characters",
@@ -2246,6 +2246,11 @@ pub(crate) const WEATHER_ROWS: [(crate::weather_options::Choice, &str, &str); 5]
         "Ground effects",
         "On: the ground near you shapes small effects: mist in hollows and over water, dust on dry soil, splashes in rain, insects by plants. Needs Advanced weather. Not in the original.",
     ),
+    (
+        crate::weather_options::Choice::FogScatter,
+        "Thick fog",
+        "On: ground mist and dust scatter light many times: thicker and softer, glowing toward the sun, dimmer deep inside. Needs Advanced weather and Volumetric light. Not in the original.",
+    ),
 ];
 
 /// The Weather audio volume row's note.
@@ -2257,12 +2262,13 @@ fn register_weather_rows(app: &mut App) {
     // One pair of plain functions per row: `Setting` keeps function pointers, not closures
     // that capture which row they are.
     type Pair = (fn(&World) -> bool, fn(&mut World, bool));
-    let pairs: [Pair; 5] = [
+    let pairs: [Pair; 6] = [
         (|_| options::row(Choice::ActorStreams), |_, on| options::set_row(Choice::ActorStreams, on)),
         (|_| options::row(Choice::PipboyDroplets), |_, on| options::set_row(Choice::PipboyDroplets, on)),
         (|_| options::row(Choice::CloudLightning), |_, on| options::set_row(Choice::CloudLightning, on)),
         (|_| options::row(Choice::LocalWind), |_, on| options::set_row(Choice::LocalWind, on)),
         (|_| options::row(Choice::GroundEffects), |_, on| options::set_row(Choice::GroundEffects, on)),
+        (|_| options::row(Choice::FogScatter), |_, on| options::set_row(Choice::FogScatter, on)),
     ];
     for ((choice, label, note), (get, set)) in WEATHER_ROWS.into_iter().zip(pairs) {
         add_setting(app, Setting { key: choice.key(), group: GROUP_GRAPHICS, label, note, switches: "", get, set, slider: None });
@@ -4508,6 +4514,7 @@ dlss-model=Preset K
             ("cloud-lightning", &[]),
             ("local-wind", &[]),
             ("ground-effects", &[]),
+            ("fog-scatter", &[]),
             (crate::weather_options::AUDIO_VOLUME_KEY, &[]),
             ("desert-haze", &["--graphics", "--graphics-only"]),
             ("volumetric-clouds", &["--graphics-only"]),
