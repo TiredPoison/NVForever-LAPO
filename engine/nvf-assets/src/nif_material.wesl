@@ -100,7 +100,7 @@ import bevy_pbr::{
 // variants that take screen derivatives of the position (`camera_p` in nif_fragment, and
 // soft_fade's two surfaces). Landscape anti-tiling runs in the main pass only. Never in a
 // shader with the ray-traced lighting compiled in (#8437; nif_fragment's `camera_p`).
-@if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
+@if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_GEAR_WET && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
 // NVForever surface buffer, the general writer's encoding (#8634).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
@@ -1055,8 +1055,8 @@ fn nif_fragment(
     // Vulkan driver lost the device with the rebuild beside the ray queries, and the rebuild
     // does not go into these shaders without a run on that driver. There `camera_p` is the
     // absolute position, so with the ray-traced rows on these sites keep the old precision.
-    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let camera_p = parallax_camera_relative_position(in.position);
-    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)) let camera_p = in.world_position.xyz;
+    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_GEAR_WET && VERTEX_UVS_A)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let camera_p = parallax_camera_relative_position(in.position);
+    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_GEAR_WET && VERTEX_UVS_A)))) && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)) let camera_p = in.world_position.xyz;
     // [design] Mesh terrain blend: the derivatives of the fragment's position (camera-relative,
     // above: the same world-axis change per pixel as the world position's), for
     // the face's geometric normal (the steepness fade, nif_surface_bindings.wesl
@@ -1107,7 +1107,7 @@ fn nif_fragment(
     // branch stays uniform control flow (WGSL's derivative rule) though the tag, read per
     // instance, could not gate it. Dry, no derivative is taken; the zero frame left is never read.
     @if(NVF_GEAR_WET && VERTEX_UVS_A && !PREPASS_PIPELINE) var gear_skinned_uv = NvfGearUv(vec2(0.0), vec3(0.0), vec3(0.0), vec2(0.0), vec2(0.0));
-    @if(NVF_GEAR_WET && VERTEX_UVS_A && !PREPASS_PIPELINE) if globals.nvf_gear.w > 0.0 { gear_skinned_uv = NvfGearUv(in.uv, dpdx(in.world_position.xyz), dpdy(in.world_position.xyz), dpdx(in.uv), dpdy(in.uv)); }
+    @if(NVF_GEAR_WET && VERTEX_UVS_A && !PREPASS_PIPELINE) if globals.nvf_gear.w > 0.0 { gear_skinned_uv = NvfGearUv(in.uv, dpdx(camera_p), dpdy(camera_p), dpdx(in.uv), dpdy(in.uv)); }
     @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     let surface = nif_surface(in.instance_index);
     // NifSurface::pipboy_screen: the picture's texture coordinates and their change across a
@@ -1120,7 +1120,7 @@ fn nif_fragment(
     // glass water (a uniform test, as `gear_skinned_uv` above). Dry, or the Droplets on the
     // Pip-Boy screen row off: no derivative more is taken and the zero frame is never read.
     @if(NVF_GEAR_WET && PIPBOY_SCREEN && VERTEX_UVS_A && !PREPASS_PIPELINE) var screen_glass_uv = NvfGearUv(vec2(0.0), vec3(0.0), vec3(0.0), vec2(0.0), vec2(0.0));
-    @if(NVF_GEAR_WET && PIPBOY_SCREEN && VERTEX_UVS_A && !PREPASS_PIPELINE) if globals.nvf_gear_screen.x + globals.nvf_gear_screen.y > 0.0 { screen_glass_uv = NvfGearUv(screen_uv, dpdx(in.world_position.xyz), dpdy(in.world_position.xyz), screen_dx, screen_dy); }
+    @if(NVF_GEAR_WET && PIPBOY_SCREEN && VERTEX_UVS_A && !PREPASS_PIPELINE) if globals.nvf_gear_screen.x + globals.nvf_gear_screen.y > 0.0 { screen_glass_uv = NvfGearUv(screen_uv, dpdx(camera_p), dpdy(camera_p), screen_dx, screen_dy); }
     // Holes (nif_material.rs "Holes"): 1 in the edge band, 0 elsewhere.
     var holes_band = 0.0;
     @if(VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {

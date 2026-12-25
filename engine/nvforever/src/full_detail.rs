@@ -1604,6 +1604,7 @@ mod tests {
             .register_required_components::<Mesh3d, Visibility>()
             .init_resource::<EmittanceState>()
             .init_resource::<crate::tree::TreeCache>()
+            .init_resource::<crate::veg_wet::VegWetImage>()
             .init_resource::<Assets<crate::tree::LeafMaterial>>()
             .init_resource::<Assets<crate::tree::BarkMaterial>>()
             .add_message::<nvf_play::RefChanged>()

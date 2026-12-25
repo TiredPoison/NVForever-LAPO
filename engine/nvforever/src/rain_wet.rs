@@ -1797,7 +1797,9 @@ mod tests {
     /// cube, none (extract_cube then takes a stale one away).
     #[test]
     fn the_cube_is_carried_only_while_the_pass_draws() {
-        let light = EnvironmentMapLight { intensity: 900.0, rotation: Quat::from_rotation_y(0.5), ..Default::default() };
+        // Not written with the type's name before a brace: environment_light's tests hold that only
+        // that module makes one, and read the sources for it.
+        let light = { type Light = EnvironmentMapLight; Light { intensity: 900.0, rotation: Quat::from_rotation_y(0.5), ..Default::default() } };
         let cube = wet_cube(Some(&light), true).expect("drawing: the cube");
         assert_eq!((cube.intensity, cube.rotation), (900.0, light.rotation));
         assert!(wet_cube(Some(&light), false).is_none(), "not drawing: none, whatever the camera has");

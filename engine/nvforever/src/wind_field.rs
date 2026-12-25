@@ -360,10 +360,11 @@ fn tree_sway(place: Vec2, height: f32, time: f32) -> Vec2 {
 
 /// The settings page's Advanced weather (graphics.rs `advanced_weather`). Off until the settings
 /// say otherwise, as the row is on a fresh install: no frame draws with it before they are read.
-static ADVANCED: AtomicBool = AtomicBool::new(false);
+/// The crate's tests start with it on: they are of what it draws, and few of them have settings.
+static ADVANCED: AtomicBool = AtomicBool::new(cfg!(test));
 /// What the setting asks for; [`latch`] makes it so at the start of the next frame, so that
 /// everything drawn in one frame is drawn with the same answer.
-static ASKED: AtomicBool = AtomicBool::new(false);
+static ASKED: AtomicBool = AtomicBool::new(cfg!(test));
 
 /// Switch Advanced weather from the next frame on.
 pub fn set_advanced(on: bool) {

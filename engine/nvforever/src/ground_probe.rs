@@ -250,12 +250,16 @@ impl Probe {
 
 /// A probe's own random number: an integer hash of its ring and lattice place.
 pub fn seed_of(ring: usize, at: (i32, i32)) -> u32 {
-    let mut h = (at.0 as u32).wrapping_mul(0x9E37_79B1) ^ (at.1 as u32).wrapping_mul(0x85EB_CA77) ^ (ring as u32).wrapping_mul(0xC2B2_AE3D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^ (h >> 15)
+    // One coordinate mixed in after the other: a sum or an xor of the three first would give
+    // neighbouring cells the same number too often.
+    let mut h = (ring as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A_7C15);
+    for v in [at.0 as u32, at.1 as u32] {
+        h = (h ^ v).wrapping_mul(0x85EB_CA6B);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xC2B2_AE35);
+        h ^= h >> 16;
+    }
+    h
 }
 
 /// The middle of lattice cell `at` of `ring`, game x and y.
