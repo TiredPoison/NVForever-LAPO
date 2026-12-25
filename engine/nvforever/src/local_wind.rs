@@ -18,7 +18,7 @@
 //! shadows and the gust field know nothing of them.
 //!
 //! **A compact list, not a simulated volume** [design; the idea of a few shared short-lived wind
-//! sources after Rockenbeck, "Blowing from the West" (GDC 2021), pp. 6-12, and of sources that
+//! sources after Rockenbeck, "Blowing from the West" (GDC 2021; titles and diagrams only), and of sources that
 //! blow one way, outwards or round, of wakes behind what moves and of particles taking a local
 //! air beside the ambient one after Feeley, "Interactive Wind and Vegetation in God of War"
 //! (SIGGRAPH 2019 Advances course), slides 17-22 and 38-41; inspiration only, no code or numbers

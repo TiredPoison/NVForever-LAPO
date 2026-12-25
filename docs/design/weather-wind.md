@@ -4,8 +4,12 @@ What this covers: the prevailing wind everything outdoors is drawn with, the gus
 how grass gets cheaper with distance, and how rain is tied to the clouds it falls from. The
 weather records drive all of it; nothing is keyed to a plugin or a weather's name.
 
-All of it is one settings row, **Advanced weather** (`advanced-weather`, under Volumetric clouds;
-`wind_field::advanced`). Off draws every part as before there was any of it. A switch while playing takes effect at the
+All of it is one settings row, **Advanced weather (experimental)** (`advanced-weather`, the first row of the
+Graphics tab's Advanced Weather category; `wind_field::advanced`), off by default in both looks. Its category's other rows
+(`weather_options.rs`) each answer only while it is on and are on by default under it: Droplets on characters, Water streams
+on characters, Droplets on the Pip-Boy screen, Lightning inside clouds, Local gusts, Ground effects, and Weather audio volume
+(0 to 100%, the rain and wind loops and thunder). The row is read once at the start of a frame (`wind_field::latch`), the first
+frame included. Off draws every part as before there was any of it. A switch while playing takes effect at the
 start of the next frame, for everything in it at once; that frame still knows how the one before
 was drawn (`nvf_weather.z`), and the cloud layers go over to the other clock's place whole, the
 dome with its shadows.
@@ -250,8 +254,11 @@ path.
 - **Gear in hand** (`gear_wet.rs`): the weapon held in first person and the Pip-Boy take a film, drops on
   what faces up and streaks down what is steep, and lose them over a minute or so, twice as fast indoors or
   under a roof. Each weapon keeps its own water; a holstered one goes on drying. It goes into the colour,
-  roughness and normal before lighting, so every light sees it once. The Pip-Boy's screen, lamps and needle,
-  lenses and glowing texels stay as they are. Snow leaves it dry. The other characters' gear and the
+  roughness and normal before lighting, so every light sees it once. The Pip-Boy's lamps and needle,
+  lenses and glowing texels stay as they are. Its screen is unlit, so with the Droplets on the Pip-Boy screen row the same
+  drop and run patterns are laid on the picture's canvas instead (`nvf_gear_screen`): each drop bends where the picture is
+  read, toward its own middle (one read, moved, held inside the canvas), with a darker rim and a small glint; runs start once
+  the Pip-Boy's drops pass 0.2 [design]. Row off or dry: one uniform test and the picture as before. Snow leaves it dry. The other characters' gear and the
   third-person body are actor_wet.rs's (below).
 - **Second surfaces** (`rain_cover/deep.rs`, phase 4) [design; after Weick and Zhou, "Simulating
   Tropical Weather in Far Cry 6", GDC 2022, slides 7 and 42 / guide sections 07 and 42; no code or
@@ -369,10 +376,46 @@ When, how often and how brightly lightning flashes, its colour and the thunder a
 own and draw the same random numbers as before. With Advanced weather a flash also has a place in the
 clouds, from a hash of its number, and lights them strongest about it. On volumetric clouds the light is
 added after the clouds' history is written, so it leaves no trail; on the dome layers it shapes the glow.
+
+With the **Lightning inside clouds** row the glow also tells where the cloud lies against the flash, from the far image's own
+distance and alpha, with no march: a cloud in front of the flash is backlit (bright thin rims, dim thick cores), one about it
+glows from inside, one beyond it shows a weaker lit face, each falling off with the ray's miss distance and the depth between.
+The dome layers pass the flash through their thin parts, and the archetype clouds take the glow's place, so reflections agree.
+Never brighter than the glow without the row; row off, the arithmetic as before [design; after Bauer, slides 38-41 as our notes
+index them, details unverified: inspiration only, no code or numbers taken].
+
 ## 5. Coupling to be careful with
 
-Local disturbances (explosions, actors) are no part of this wind and cannot steer clouds.
+Local disturbances never change this wind and cannot steer clouds, rain or cloud shadows. They are a list of their own beside
+it, below.
 Grass fire reads `tree::wind_vector` as before. Scripts read the same values as before.
+
+### Local gusts (`local_wind.rs`, `wind_field.wesl`)
+
+With the **Local gusts** row, up to eight short-lived sources are kept about the camera and published in the frame's globals
+(`nvf_local_wind`): a sphere each, blowing one way, outwards, or round an axis, strongest inside and nothing at its reach. They
+come from events the game already sends: a shot (ahead of the muzzle), an explosion (outwards, by its radius), the player's
+swing, an actor's blow, and the wake of the nearest moving actors. Each rises, holds and decays exponentially and is carried
+downwind by a share of the weather's wind. Grass, trees and placed plants lean by the local air on top of the gust's lean, in a
+calm too, by the weights the gust's lean has (feet and trunks stand), bent and not stretched; particles in world space that are
+not the weather's own are pushed along it, never slowed. Sources are not blocked by walls. With no source alive, or the row off,
+each consumer pays one uniform test [design; a few shared sources of three kinds after Feeley; a compact list and not a
+simulated volume is our choice; every number is ours].
+
+### Ground probes (`ground_probe.rs`, `ground_fx.rs`)
+
+With the **Ground effects** row, 128 probes in two toroidal 8x8 rings (192 and 768 units apart) sit on a world-anchored lattice
+about the camera. A probe reads, on a budget of 64 reads a second, the terrain's height and slope, the landscape material,
+water, overhead cover (the rain's cover grid, which then refreshes its roof tops at 120 rays a second in dry weather) and
+wetness; it casts no ray of its own. `ground_fx.rs` turns the readings into strengths for mist (hollows, water, calm and humid
+air), blown dust (dry open soil in wind) and insects (by plants), each with a two-threshold gate and exponential easing, weighed
+by distance. Mist and dust thicken the local air medium's two ground densities (`medium_air_local.rs`), so they draw only with
+Volumetric light under Physical lighting. Insects are a rule and a list of sites: nothing draws them yet. Rain splashes stay
+`rain_impacts.rs`'s. Row off: the storage is dropped and the densities are their inputs, bit for bit [design, NVForever's own:
+no first-hand description of another game's probe system was read].
+
+Code Mods: none of these rows has a hook yet; `LocalWind` (a push at a place) and `GroundProbes` (a reading at a place) are
+the seams one would use.
 
 ## 6. Test aids
 
@@ -381,7 +424,7 @@ Grass fire reads `tree::wind_vector` as before. Scripts read the same values as 
 `NVF_RAIN_IMPACTS=0|count`; `NVF_RAIN_WET=0|full` (full starts soaked), and a view of its parts
 `class`, `film`, `water`, `reflect` (joined by commas); `NVF_RAIN_LIGHT=0`, `NVF_RAIN_LIGHT_LOG=1`;
 `NVF_GEAR_WET=0|full|<0-1>`; `NVF_ACTOR_WET=0|full|<0-1>`; `NVF_VEG_WET=0|full`,
-`NVF_VEG_DROPS=1`; `NVF_RAIN_RUNOFF=0|log`; `NVF_DUST_WET=0|log`; `NVF_STORM_FRONT=0`; `NVF_BOLT=0|always|log`; `NVF_AIR_MOISTURE=0|full|mist`; `NVF_WEATHER_AUDIO=0|log`. Five
+`NVF_VEG_DROPS=1`; `NVF_RAIN_RUNOFF=0|log`; `NVF_DUST_WET=0|log`; `NVF_STORM_FRONT=0`; `NVF_BOLT=0|always|log`; `NVF_AIR_MOISTURE=0|full|mist`; `NVF_WEATHER_AUDIO=0|log`; `NVF_GROUND_PROBES=log`; `NVF_GROUND_FX=0|log|<gain>`. Five
 strengths to compare at: 0, 0.1, 0.2, 0.5, 1.
 
 ## 7. Sources
