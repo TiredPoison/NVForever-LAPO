@@ -328,6 +328,13 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
     }
 }
 
+/// Whether exterior cell (`x`, `y`)'s landscape textures were read already (found or not), so
+/// [`terrain_material`] there reads no record: the ground probes (ground_probe.rs) take one new
+/// cell a frame at most.
+pub(crate) fn land_cached(s: &AnimSounds, world: u32, x: i32, y: i32) -> bool {
+    s.land.contains_key(&(world, x, y))
+}
+
 /// The Havok material of the landscape texture showing most at `p` in exterior cell
 /// (`x`, `y`); `None` for the default texture.
 pub(crate) fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {

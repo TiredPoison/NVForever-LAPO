@@ -398,6 +398,7 @@ pub(crate) fn collect_air_local_lights(
     mut out: ResMut<AirLocalLights>,
     wet: crate::dust_wet::DustWet,
     moisture: Option<Res<crate::air_moisture::AirMoisture>>,
+    ground_fx: Option<Res<crate::ground_fx::GroundFx>>,
 ) {
     let k = strength.as_deref().map_or(crate::medium_air_demand::STRENGTH_DEFAULT, |s| s.0).max(0.0);
     if !air_local_runs(wanted.as_deref(), strength.as_deref()) {
@@ -468,6 +469,11 @@ pub(crate) fn collect_air_local_lights(
         // mist, lit by its sun, ambient and lamps; exactly the medium's own with neutral air
         // (always so with Advanced weather off). The fog path draws none while this runs.
         let mist_sigma = crate::air_moisture::froxel_mist_sigma(mist_sigma, moisture.as_deref().map_or(0.0, |m| m.mist), k);
+        // The ground probes' mist and blown dust about the camera (crate::ground_fx, the Ground
+        // effects row): the same two densities thickened; each is the input itself, bit for bit,
+        // with the row off or nothing of the kind about.
+        let dust_sigma = crate::ground_fx::air_dust_sigma(dust_sigma, ground_fx.as_deref());
+        let mist_sigma = crate::ground_fx::air_mist_sigma(mist_sigma, ground_fx.as_deref(), k);
         let dt = time.as_deref().map_or(0.0, Time::delta_secs).clamp(0.0, 0.25);
         // The trees' wind (one source for trees, haze and dust, #7925).
         wind_drift.advance(haze_drift_velocity(crate::tree::wind_vector(sky)), dt);

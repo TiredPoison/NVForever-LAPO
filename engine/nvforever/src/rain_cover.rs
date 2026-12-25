@@ -34,6 +34,12 @@
 //!   whose height changed by more than [`MARGIN`] forgets its sub-squares. Only while the
 //!   weather's precipitation falls outdoors, or with Advanced weather while any rain or snow
 //!   falls or the ground is wet from it (rain_wet.rs).
+//! - **Dry weather, for the ground probes** [design]: while ground_probe.rs asks
+//!   ([`RainCover::want_for_probes`]: its settings row on, outdoors), the squares' tops are kept
+//!   sampled without rain too, on [`DRY_RAYS_PER_SEC`] rays in batches of [`DRY_BATCH`]
+//!   ([`dry_budget`]; the full budget for [`DRY_FILL_SECS`] after a world change or a first ask),
+//!   the grid only ([`RainCover::sample_tops`]): no slanted lines, no second surfaces. Without
+//!   the ask a dry frame casts nothing, as before.
 //! - **On the GPU** (rain_cover_gpu.rs, rain_cover.wesl): one texel a sub-square
 //!   ([`CoverGrid::fine_texels`]), the true surface height (no margin), the square's place
 //!   (the shaders check the slot holds the place's own square) and its mark ([`mark`]: known,
@@ -696,6 +702,39 @@ pub struct RainCover {
     /// The grid's highest known top ([`CoverGrid::highest`]) and the grid generation it is of:
     /// worked out once a change ([`Self::settle`]), not on every query.
     highest: (u64, Option<f32>),
+    /// The ground probes (ground_probe.rs) want the grid's tops kept in dry weather too
+    /// ([`Self::want_for_probes`]).
+    probes_want: bool,
+    /// Dry weather's rays owed ([`dry_budget`]) and the seconds left of a fill at the full budget
+    /// ([`DRY_FILL_SECS`]: after a world change, or when the probes first ask).
+    dry_credit: f32,
+    dry_fill: f32,
+}
+
+/// Rays a second for the grid's tops in dry weather, when only the ground probes ask
+/// ([`RainCover::want_for_probes`]), and the batch they are cast in [design: a twelfth of the
+/// rain's 24 a frame at 60 frames; the squares' centres (58 a second due) stay fresh, the
+/// sub-squares come round more slowly; one pass over the grid a batch, not a frame].
+pub const DRY_RAYS_PER_SEC: f32 = 120.0;
+pub const DRY_BATCH: usize = 6;
+/// Seconds at the rain's full budget after a world change or the probes' first ask, so the roofs
+/// about the camera are known in about half a second instead of five [design].
+pub const DRY_FILL_SECS: f32 = 1.0;
+
+/// The rays dry weather casts this frame for the probes: none until [`DRY_BATCH`] are owed at
+/// [`DRY_RAYS_PER_SEC`], then the batch, one a frame at most. No more than two batches are ever
+/// owed (a long frame saves up no burst); a time not finite or not positive owes nothing.
+pub fn dry_budget(credit: &mut f32, dt: f32) -> usize {
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let batch = DRY_BATCH as f32;
+    let owed = if credit.is_finite() { credit.max(0.0) } else { 0.0 };
+    *credit = (owed + dt * DRY_RAYS_PER_SEC).min(2.0 * batch);
+    if *credit >= batch {
+        *credit -= batch;
+        DRY_BATCH
+    } else {
+        0
+    }
 }
 
 impl RainCover {
@@ -908,6 +947,7 @@ impl RainCover {
             self.deep.forget();
             self.world = Some(world);
             self.built = built;
+            self.dry_fill = DRY_FILL_SECS;
         } else if built != self.built {
             self.built = built;
             self.grid.stale();
@@ -951,6 +991,48 @@ impl RainCover {
         rays += self.grid.sample_classed(eye.truncate(), RAYS_PER_FRAME - rays, |at| cast(at.extend(eye.z + RAY_RISE), at.extend(eye.z - RAY_DROP)));
         self.deep.refresh(&self.grid, eye);
         rays += self.layer.sample(eye, RAYS_PER_FRAME - rays, |a, b| cast(a, b).map(|f| f.0));
+        self.settle();
+        rays
+    }
+
+    /// Whether the ground probes ask for the tops in dry weather.
+    pub fn probes_want(&self) -> bool {
+        self.probes_want
+    }
+
+    /// The ground probes (ground_probe.rs) ask for the grid's tops in dry weather too, or stop
+    /// asking: [`update_cover`] then keeps the squares sampled on [`dry_budget`]'s rays while no
+    /// rain falls and the ground is dry. A first ask fills at the full budget for
+    /// [`DRY_FILL_SECS`]. Nothing else changes; without the ask the cover is sampled exactly as
+    /// before.
+    pub fn want_for_probes(&mut self, want: bool) {
+        if want && !self.probes_want {
+            self.dry_fill = DRY_FILL_SECS;
+            self.dry_credit = 0.0;
+        }
+        self.probes_want = want;
+    }
+
+    /// The rays of a dry frame of `dt` seconds for the probes: the full budget while a fill
+    /// lasts, else [`dry_budget`]'s; none when the probes do not ask.
+    fn dry_rays(&mut self, dt: f32) -> usize {
+        if !self.probes_want {
+            return 0;
+        }
+        if self.dry_fill > 0.0 {
+            self.dry_fill -= if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+            return RAYS_PER_FRAME;
+        }
+        dry_budget(&mut self.dry_credit, dt)
+    }
+
+    /// A dry frame's rays about game `eye` for the ground probes: the grid's tops only, at most
+    /// `budget` (never more than [`RAYS_PER_FRAME`]), in [`CoverGrid::plan`]'s own order. The
+    /// wind-aligned layer and the second surfaces are not cast (no rain leans, nothing is wetted);
+    /// the columns a changed top voids are dropped as after any grid sample. The rays cast.
+    pub fn sample_tops(&mut self, eye: Vec3, budget: usize, mut cast: impl FnMut(Vec3, Vec3) -> Option<(f32, Surface)>) -> usize {
+        let rays = self.grid.sample_classed(eye.truncate(), budget.min(RAYS_PER_FRAME), |at| cast(at.extend(eye.z + RAY_RISE), at.extend(eye.z - RAY_DROP)));
+        self.deep.refresh(&self.grid, eye);
         self.settle();
         rays
     }
@@ -1025,23 +1107,31 @@ pub fn update_cover(
     let streaks = sky.is_some_and(|s| crate::rain_haze::sky_fall(s).intensity > 0.0);
     // And while the ground is still wet after it (rain_wet.rs): what lies under a roof stays dry.
     let wet = wetness.is_some_and(|w| w.shows());
-    let falling = (fx.is_some_and(|f| f.precipitation_falls()) || streaks || wet) && sky.is_some_and(|s| s.interior.is_none());
+    let outdoors = sky.is_some_and(|s| s.interior.is_none());
+    let falling = (fx.is_some_and(|f| f.precipitation_falls()) || streaks || wet) && outdoors;
     let Ok(cam) = camera.single() else { return };
+    // Dry weather: only when the ground probes ask (ground_probe.rs), and then the tops alone on
+    // a small budget; without the ask, nothing (as before the probes).
+    let dry = !falling && outdoors && cover.probes_want();
     // A step still running off the frame's chain: no wait, no ray this frame.
-    if !falling || phys.world.pending() {
+    if !(falling || dry) || phys.world.pending() {
+        return;
+    }
+    let budget = if falling { RAYS_PER_FRAME } else { cover.dry_rays(time.delta_secs()) };
+    if budget == 0 {
         return;
     }
     let eye = bevy_to_game(cam.translation);
-    let slant = local_slant(sky, wind.as_deref());
     let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::melee_ignores(), ..Default::default() };
-    let rays = cover.sample(eye, slant, |from, to| {
+    let cast = |from: Vec3, to: Vec3| {
         // A cell not loaded yet has no collision to find: not known, tried again later.
         if !phys.ready_at(from.to_array()) || !phys.ready_at(to.to_array()) {
             return None;
         }
         let d = to - from;
         surface(phys.ray(from.to_array(), d.normalize_or_zero().to_array(), d.length(), filter.clone()))
-    });
+    };
+    let rays = if falling { cover.sample(eye, local_slant(sky, wind.as_deref()), cast) } else { cover.sample_tops(eye, budget, cast) };
     cover.rays += rays as u64;
     cover.most_known = cover.most_known.max(cover.grid.known());
 }
@@ -1680,5 +1770,62 @@ mod tests {
         assert_eq!(c.receiver_at(road), Some((0.0, Surface::Absorbent)), "the road");
         assert_eq!(c.receiver_at(Vec3::new(100.0, 401.0, -20.0)), Some((400.0, Surface::Hard)), "the deck");
         assert_eq!(c.exposure_at_level(road, Vec2::ZERO), Exposure::new(0.0, CONFIDENCE_SLANT));
+    }
+
+    /// Dry weather's rays for the probes: in batches at their rate whatever the frame's length, a
+    /// hitch owing one batch only, and none without the ask.
+    #[test]
+    fn the_dry_budget_is_a_rate_not_a_frame_count() {
+        for fps in [30.0_f32, 60.0, 144.0] {
+            let (mut credit, mut rays) = (0.0, 0);
+            for _ in 0..(10.0 * fps) as usize {
+                let n = dry_budget(&mut credit, 1.0 / fps);
+                assert!(n == 0 || n == DRY_BATCH);
+                rays += n;
+            }
+            let want = 10.0 * DRY_RAYS_PER_SEC;
+            assert!((rays as f32 - want).abs() <= want * 0.06 + DRY_BATCH as f32, "{fps} fps: {rays} rays in ten seconds");
+        }
+        let mut credit = 0.0;
+        assert_eq!(dry_budget(&mut credit, 30.0), DRY_BATCH, "a hitch");
+        assert_eq!(dry_budget(&mut credit, 0.0), DRY_BATCH, "one batch a frame");
+        assert_eq!(dry_budget(&mut credit, 0.0), 0, "and no more than two saved up");
+        for bad in [f32::NAN, f32::INFINITY, -1.0] {
+            let mut credit = 0.0;
+            assert_eq!(dry_budget(&mut credit, bad), 0, "{bad}");
+            assert_eq!(credit, 0.0, "{bad}");
+        }
+        let mut c = RainCover::default();
+        assert_eq!(c.dry_rays(1.0), 0, "not asked: no ray");
+        c.want_for_probes(true);
+        assert_eq!(c.dry_rays(0.5), RAYS_PER_FRAME, "a first ask fills at the full budget");
+        assert_eq!(c.dry_rays(0.6), RAYS_PER_FRAME);
+        assert!(c.dry_rays(1.0 / 60.0) <= DRY_BATCH, "then the small one");
+        c.want_for_probes(false);
+        assert_eq!(c.dry_rays(1.0), 0);
+    }
+
+    /// The probes' dry sampling fills the grid's tops and leaves the slanted lines alone.
+    #[test]
+    fn dry_sampling_knows_the_roofs_and_casts_no_line() {
+        let mut c = RainCover::default();
+        c.observe(key(1), 0);
+        let eye = Vec3::new(10.0, 10.0, 50.0);
+        let roof = |a: Vec3, _: Vec3| Some((if (0.0..480.0).contains(&a.x) { 300.0 } else { 0.0 }, Surface::Hard));
+        let mut rays = 0;
+        for _ in 0..SQUARES {
+            let n = c.sample_tops(eye, DRY_BATCH, roof);
+            assert!(n <= DRY_BATCH);
+            rays += n;
+        }
+        assert_eq!(c.grid.known(), SQUARES, "{rays} rays");
+        assert_eq!(c.height(100.0, 10.0), Some(300.0));
+        assert_eq!(c.height(-100.0, 10.0), Some(0.0));
+        c.age(REFRESH_SECS + 1.0);
+        let n = c.sample_tops(eye, 1000, roof);
+        assert!(n > 0 && n <= RAYS_PER_FRAME, "never more than a rainy frame's: {n}");
+        // Under the roof: sheltered; beside it: open (straight down, the probes' question).
+        assert_eq!(c.exposure(Vec3::new(100.0, 4.0, -10.0), Vec2::ZERO).open, 0.0);
+        assert_eq!(c.exposure(Vec3::new(-100.0, 4.0, -10.0), Vec2::ZERO).open, 1.0);
     }
 }
