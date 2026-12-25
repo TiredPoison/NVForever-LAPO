@@ -400,6 +400,7 @@ fn which_surfaces_read() {
         let surface = NifSurfaceKey {
             refract: on(0),
             first_person: on(1),
+            moment: 0,
             pipboy_screen: on(2),
             add_linear: on(3),
             depth_write: on(4),

@@ -589,6 +589,7 @@ mod shared_table_tests {
         ("local-wind", "Graphics"),
         ("ground-effects", "Graphics"),
         ("fog-scatter", "Graphics"),
+        ("particle-depth", "Graphics"),
         ("weather-audio-volume", "Graphics"),
         ("desert-haze", "Graphics"),
         ("volumetric-clouds", "Graphics"),

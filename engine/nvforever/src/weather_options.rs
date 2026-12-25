@@ -33,11 +33,15 @@ pub enum Choice {
     /// The ground mist and dust in the air scatter the light more than once: thicker, softer,
     /// lit from within toward the sun (ground_dust.wesl, medium_air_local.wesl).
     FogScatter,
+    /// Blended particle systems hide each other by depth, whatever order they are drawn in
+    /// (particle_moments.rs). The one row that starts off under Advanced weather: it changes how
+    /// every blended particle is drawn.
+    ParticleDepth,
 }
 
 impl Choice {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Choice; 6] = [Choice::ActorStreams, Choice::PipboyDroplets, Choice::CloudLightning, Choice::LocalWind, Choice::GroundEffects, Choice::FogScatter];
+    pub const ALL: [Choice; 7] = [Choice::ActorStreams, Choice::PipboyDroplets, Choice::CloudLightning, Choice::LocalWind, Choice::GroundEffects, Choice::FogScatter, Choice::ParticleDepth];
 
     /// The row's key (the INI's and the test aid's).
     pub const fn key(self) -> &'static str {
@@ -48,12 +52,14 @@ impl Choice {
             Choice::LocalWind => "local-wind",
             Choice::GroundEffects => "ground-effects",
             Choice::FogScatter => "fog-scatter",
+            Choice::ParticleDepth => "particle-depth",
         }
     }
 
     fn cell(self) -> &'static AtomicBool {
         // On once Advanced weather is: the parent row is the one switch a player has to find.
-        static CELLS: [AtomicBool; 6] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)];
+        // But Particle depth blending, which is off until asked for.
+        static CELLS: [AtomicBool; 7] = [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(false)];
         &CELLS[self as usize]
     }
 }

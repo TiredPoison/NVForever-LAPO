@@ -12,7 +12,8 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     extract_component::ExtractComponent,
-    render_phase::ViewSortedRenderPhases,
+    render_phase::{PhaseItem, ViewSortedRenderPhases},
+    sync_world::MainEntity,
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp, TextureUsages},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
@@ -59,6 +60,28 @@ pub fn reset_preserve_main_pass_attachments(
             .entity(entity)
             .insert(PreserveMainPassAttachments::default());
     }
+}
+
+/// NVForever patch (particle moments, nvforever particle_moments.rs): the transparent items
+/// [`main_transparent_pass_3d`] leaves out, by main entity. They stay in the phase, sorted and
+/// with their pipelines, for passes of their own to draw with `render_range`. Empty or absent:
+/// the whole phase in one call, as upstream.
+#[derive(Resource, Default)]
+pub struct MainTransparentPassSkips(pub bevy_platform::collections::HashSet<MainEntity>);
+
+/// The runs of consecutive kept items, in the phase's order.
+pub fn kept_runs(skipped: impl Iterator<Item = bool>) -> Vec<core::ops::Range<usize>> {
+    let mut runs: Vec<core::ops::Range<usize>> = Vec::new();
+    for (index, skipped) in skipped.enumerate() {
+        if skipped {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == index => run.end = index + 1,
+            _ => runs.push(index..index + 1),
+        }
+    }
+    runs
 }
 
 /// Resolves the [`StoreOp`] for the main depth and multisampled color attachments at the end of
@@ -114,6 +137,7 @@ pub fn main_transparent_pass_3d(
     depth_textures: Query<(Entity, &ViewDepthStencilTexture)>,
     view_targets: Query<(Entity, &ViewTarget)>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    skips: Option<Res<MainTransparentPassSkips>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -204,8 +228,29 @@ pub fn main_transparent_pass_3d(
             render_pass.set_camera_viewport(&viewport);
         }
 
-        if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
-            error!("Error encountered while rendering the transparent phase {err:?}");
+        // NVForever patch: without skips the whole phase, as upstream.
+        match skips.as_deref().filter(|skips| !skips.0.is_empty()) {
+            None => {
+                if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
+                    error!("Error encountered while rendering the transparent phase {err:?}");
+                }
+            }
+            Some(skips) => {
+                let runs = kept_runs(
+                    transparent_phase
+                        .items
+                        .values()
+                        .map(|item| skips.0.contains(&item.main_entity())),
+                );
+                for run in runs {
+                    if let Err(err) =
+                        transparent_phase.render_range(&mut render_pass, world, view_entity, run)
+                    {
+                        error!("Error encountered while rendering the transparent phase {err:?}");
+                        break;
+                    }
+                }
+            }
         }
 
         pass_span.end(&mut render_pass);
@@ -236,6 +281,14 @@ mod tests {
 
     const PREPASS_SOURCE: TextureUsages =
         TextureUsages::RENDER_ATTACHMENT.union(TextureUsages::COPY_SRC);
+
+    #[test]
+    fn kept_runs_are_the_phase_without_the_skipped_items_in_order() {
+        assert_eq!(kept_runs([false, false, false].into_iter()), [0..3]);
+        assert_eq!(kept_runs([true, false, false, true, true, false].into_iter()), [1..3, 5..6]);
+        assert!(kept_runs([true, true].into_iter()).is_empty());
+        assert!(kept_runs(core::iter::empty()).is_empty());
+    }
 
     #[test]
     fn opted_in_view_discards_depth_and_msaa_source_after_resolving() {

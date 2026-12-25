@@ -2348,6 +2348,21 @@ its parts and are greyed while it is off ("Needs Advanced Weather.").
 - More: docs/design/weather-wind.md
 - Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
 
+### `particle-depth`: Particle depth blending
+
+- On the page: On: smoke, dust and other blended particles hide each other by depth, not by draw
+  order, so crossing clouds do not pop. Needs Advanced weather, Light glow and no MSAA. Not in
+  the original.
+- In full: On: every alpha-blended particle system is drawn three times. One draw sums, per
+  pixel, how much the particles there absorb and at what depths; one, in the usual sorted pass,
+  only dims what is behind; one adds each particle's colour by the share the nearer particles
+  leave of it. Two systems that pass through each other then cross-fade where they used to swap
+  places in one frame. Additive and multiplied particles are drawn as before. Off, with MSAA,
+  or with Light glow off: every particle system drawn once, in sorted order, as before the row. Off by
+  default also with Advanced weather on.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
 ### `weather-audio-volume`: Weather audio volume
 
 - On the page: How loud rain, wind and thunder are beside the other sounds: 100% is each sound's

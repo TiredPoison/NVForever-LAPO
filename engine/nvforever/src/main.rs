@@ -198,6 +198,7 @@ mod grass_lod;
 mod ground_dust;
 mod ground_fx;
 mod ground_spawn;
+mod particle_moments;
 mod ground_probe;
 mod head_look;
 mod rigid_head_probe;
@@ -3515,7 +3516,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Update, settings::script_fov.before(nvf_play::PlaySet::Scripts));
         // The weather's sounds, precipitation and lightning (weather_fx.rs).
         app.add_plugins((weather_fx::WeatherFxPlugin, rain_cover::RainCoverPlugin));
-        app.add_plugins((ground_probe::GroundProbePlugin, ground_fx::GroundFxPlugin, ground_spawn::GroundSpawnPlugin));
+        app.add_plugins((ground_probe::GroundProbePlugin, ground_fx::GroundFxPlugin, ground_spawn::GroundSpawnPlugin, particle_moments::ParticleMomentsPlugin));
     }
     if play.is_none() {
         // The fade's length follows the drawn volume outside play too (the time-lapse, #5492).

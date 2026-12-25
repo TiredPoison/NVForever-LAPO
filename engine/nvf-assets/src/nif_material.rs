@@ -1079,6 +1079,10 @@ pub struct NifSurface {
     /// Pip-Boy's glare over the menus (nvforever `pipboy_arm.rs`), which has to stay on the
     /// arms' squeezed depth, so Bevy's own unlit additive material cannot draw it [design].
     pub add_linear: bool,
+    /// [design] The draw's part in the particle moments (nvforever particle_moments.rs; the
+    /// `MOMENT_*` constants): 0 for every shape but a particle system's three draws while the
+    /// Particle depth blending row is on. Pipelines only: no value reaches the shader.
+    pub moment: u8,
     /// The Pip-Boy's screen (nvforever `pipboy_arm.rs`): red stops at a ceiling after the
     /// tint, so the scanlines dim green and blue and leave bright red where it is, and its
     /// pixels are marked in alpha so the image-space grade leaves them alone
@@ -1408,6 +1412,7 @@ impl Default for NifSurface {
             depth_write: false,
             first_person: false,
             add_linear: false,
+            moment: 0,
             pipboy_screen: false,
             pipboy_a: Vec4::ZERO,
             pipboy_b: Vec4::ZERO,
@@ -1442,6 +1447,63 @@ impl Default for NifSurface {
     }
 }
 
+/// [`NifSurface::moment`]: the system's own draw in the sorted transparent pass. It writes no
+/// colour and keeps its alpha, so the blend only dims what is behind it, which no order changes.
+pub const MOMENT_HIDE: u8 = 1;
+/// [`NifSurface::moment`]: the draw that adds the system's absorbance and its first two depth
+/// moments to the moment image, before the transparent pass.
+pub const MOMENT_WRITE: u8 = 2;
+/// [`NifSurface::moment`]: the draw that adds the system's colour after the transparent pass,
+/// each fragment by the share of it the moments say is not hidden by the particles nearer.
+pub const MOMENT_ADD: u8 = 3;
+
+/// The colour format of a view that takes the moments: Bevy's for an HDR view's main texture
+/// [documented: vendored bevy_render view/mod.rs `main_texture_format`].
+pub const MOMENT_FORMAT: bevy::render::render_resource::TextureFormat = bevy::render::render_resource::TextureFormat::Rgba16Float;
+
+/// Whether a pipeline takes the moments: a main pass of one sample that draws into an HDR
+/// view's colour (`target`, its first target's format). The moment image is the view's own
+/// format and the colour is added in linear light, which is not what a view that tone maps in
+/// the shader holds; with MSAA the image would have to be multisampled too. Elsewhere all three
+/// draws are an ordinary blended shape, and nvforever draws the two added ones nowhere.
+/// `transmission`: the view binds its transmission texture, which the colour draw reads the
+/// moments through (a view with `ScreenSpaceTransmission`: vendored bevy_pbr mesh.rs gives its
+/// pipelines `VIEW_TRANSMISSION_TEXTURE`).
+pub fn moments_apply(target: Option<bevy::render::render_resource::TextureFormat>, samples: u32, prepass: bool, transmission: bool) -> bool {
+    !prepass && transmission && samples == 1 && target == Some(MOMENT_FORMAT)
+}
+
+/// The shader def of a moment role, `None` for 0 and any other value.
+pub fn moment_def(role: u8) -> Option<&'static str> {
+    match role {
+        MOMENT_HIDE => Some("NVF_MOMENT_HIDE"),
+        MOMENT_WRITE => Some("NVF_MOMENT_WRITE"),
+        MOMENT_ADD => Some("NVF_MOMENT_ADD"),
+        _ => None,
+    }
+}
+
+/// [`NifSurface::moment`] in the pipeline: the role's def, and for the two added draws a blend
+/// that sums (the moment draw on every channel, the colour draw on the colour alone).
+fn moment_pipeline(descriptor: &mut RenderPipelineDescriptor, role: u8) {
+    use bevy::render::render_resource::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+    let prepass = descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE"));
+    let samples = descriptor.multisample.count;
+    let Some(fragment) = descriptor.fragment.as_mut() else { return };
+    let target = fragment.targets.first().and_then(|t| t.as_ref()).map(|t| t.format);
+    let transmission = fragment.shader_defs.contains(&ShaderDefVal::from("VIEW_TRANSMISSION_TEXTURE"));
+    let (Some(def), true) = (moment_def(role), moments_apply(target, samples, prepass, transmission)) else { return };
+    fragment.shader_defs.push(def.into());
+    if role == MOMENT_HIDE {
+        return;
+    }
+    let sum = BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add };
+    let keep = BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add };
+    for target in fragment.targets.iter_mut().flatten() {
+        target.blend = Some(BlendState { color: sum, alpha: if role == MOMENT_WRITE { sum } else { keep } });
+    }
+}
+
 /// The part of [`NifSurface`] that selects the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NifSurfaceKey {
@@ -1454,6 +1516,8 @@ pub struct NifSurfaceKey {
     pub depth_write: bool,
     pub first_person: bool,
     pub add_linear: bool,
+    /// [`NifSurface::moment`].
+    pub moment: u8,
     pub pipboy_screen: bool,
     /// A landscape material with anti-tiling on and a repeat to place it with.
     pub anti_tiling: bool,
@@ -1504,6 +1568,7 @@ impl NifSurfaceKey {
             depth_write: surface.depth_write,
             first_person: surface.first_person,
             add_linear: surface.add_linear,
+            moment: surface.moment,
             pipboy_screen: surface.pipboy_screen,
             anti_tiling: surface.anti_tiling && crate::terrain_sampling::repeat_valid(surface.terrain_repeat),
             terrain_layer: crate::terrain_sampling::repeat_valid(surface.terrain_repeat),
@@ -1611,6 +1676,7 @@ impl MaterialExtension for NifSurface {
             }
         }
         add_display_aid_def(descriptor, key.mesh_key, add_display_aid());
+        moment_pipeline(descriptor, key.bind_group_data.moment);
         if key.bind_group_data.pipboy_screen && !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("PIPBOY_SCREEN".into());
@@ -2676,7 +2742,7 @@ mod tests {
     #[test]
     fn only_opaque_single_sampled_world_skin_takes_the_skin_split() {
         use bevy::render::render_resource::BlendState;
-        let skin = NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false };
+        let skin = NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: true, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false };
         let view = MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::NVF_SKIN_ALBEDO | MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE;
         let main = main_pipeline(1, None);
         assert!(skin_split_applies(true, &main, view, &skin, true), "a face in the world view");
@@ -3008,7 +3074,7 @@ mod tests {
         // Only the switches in `NifSurfaceKey` select the pipeline; the falloff and the
         // alpha cut are uniforms.
         let mut surface = NifSurface::default();
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: false, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         assert_eq!(surface.alpha_cut, 0.0);
         assert_eq!(surface.emissive_rule, Vec4::ZERO);
         assert_eq!(NifSurfaceUniform::from(&surface).emissive_rule, Vec4::ZERO);
@@ -3018,19 +3084,19 @@ mod tests {
         assert_eq!(NifSurfaceUniform::from(&surface).emissive_rule, surface.emissive_rule);
         assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey::from(&NifSurface::default()));
         surface.decal = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: false, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         surface.hard_edges = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: false, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         surface.shade_light = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         // The refraction strength is a uniform; whether the shape refracts is the pipeline's.
         surface.refraction = 0.1;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: false, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         surface.refract = true;
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: false, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: false, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         // A FaceGen offset selects the tinting shader and also enables the skin key bit.
         surface.facegen_offset = Some(Handle::default());
-        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, add_linear: false, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
+        assert_eq!(NifSurfaceKey::from(&surface), NifSurfaceKey { decal: true, refract: true, hard_edges: true, shade_light: true, facegen: true, depth_write: false, first_person: false, add_linear: false, moment: 0, pipboy_screen: false, anti_tiling: false, terrain_layer: false, lod_terrain: false, skin: true, foliage: false, eye: false, hair: false, outfit: false, soft: false, hdr: false, shadow_both_sides: false, plant_wind: false });
         assert!(NifSurfaceKey::from(&NifSurface { lod_terrain: true, ..default() }).lod_terrain);
         assert!(!NifSurfaceKey::from(&NifSurface::default()).lod_terrain);
         assert!(NifSurfaceKey::from(&NifSurface { skin: true, ..default() }).skin);

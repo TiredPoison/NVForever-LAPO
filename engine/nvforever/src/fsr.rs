@@ -107,7 +107,7 @@ pub struct FsrReactive;
 /// render world (its phase items name it by its main entity), so the mark is carried over as a
 /// set.
 #[derive(Resource, Default)]
-struct ReactiveEntities(bevy::platform::collections::HashSet<MainEntity>);
+pub(crate) struct ReactiveEntities(pub(crate) bevy::platform::collections::HashSet<MainEntity>);
 
 fn extract_reactive(mut set: ResMut<ReactiveEntities>, marked: Extract<Query<Entity, With<FsrReactive>>>) {
     set.0.clear();
@@ -689,7 +689,7 @@ fn preserve_particle_layer_depth(
 /// its colour only (Bevy's `AlphaMode::Add` writes no alpha). The masks read both
 /// (`fsr_reactive.wgsl` `presence_pass`). Cleared every frame FSR's masks are made, with or
 /// without particles.
-fn particle_layer(
+pub(crate) fn particle_layer(
     world: &World,
     view: ViewQuery<(&ExtractedCamera, &ExtractedView, &ViewDepthStencilTexture, &PreparedFsr, Option<&MainPassResolutionOverride>)>,
     phases: Res<ViewSortedRenderPhases<Transparent3d>>,

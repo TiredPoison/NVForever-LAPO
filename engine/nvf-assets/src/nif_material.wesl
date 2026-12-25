@@ -168,6 +168,48 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
 // origin along +z where it is aimed at the spike's one triangle (z = 1, nvforever
 // rt_shadows/spike.rs), along -z where it is aimed away, by 64-pixel squares of the screen, so
 // that both colours show wherever NIF surfaces are drawn: green for a hit, magenta for a miss.
+// [design] Particle moments (nif_material.rs `MOMENT_*`, nvforever particle_moments.rs; the
+// idea of moment-based order-independent transparency, here with the absorbance and two depth
+// moments in one image). A particle system is drawn three times: NVF_MOMENT_WRITE adds, per
+// fragment, its absorbance -ln(1 - alpha) and that times the depth and the depth squared;
+// NVF_MOMENT_HIDE, in the sorted pass, only dims what is behind; NVF_MOMENT_ADD adds the colour
+// by the share the moments leave it. No draw's result depends on the order of the others.
+//
+// The depth the moments are of: the octaves of distance past the near plane over 20 (the
+// depth buffer holds near / distance), so a metre apart weighs the same near and far.
+@if(!PREPASS_PIPELINE && (NVF_MOMENT_WRITE || NVF_MOMENT_ADD)) fn nvf_moment_depth(z: f32) -> f32 {
+    return saturate(-log2(max(z, 1e-7)) / 20.0);
+}
+// Alpha stops at 0.98: an opaque fragment's absorbance has no end.
+@if(!PREPASS_PIPELINE && (NVF_MOMENT_WRITE || NVF_MOMENT_ADD)) fn nvf_moment_absorbance(alpha: f32) -> f32 {
+    return -log(1.0 - min(saturate(alpha), 0.98));
+}
+@if(!PREPASS_PIPELINE && NVF_MOMENT_WRITE) fn nvf_moment_write(alpha: f32, z: f32) -> vec4<f32> {
+    let absorbance = nvf_moment_absorbance(alpha);
+    let depth = nvf_moment_depth(z);
+    return vec4(absorbance, absorbance * depth, absorbance * depth * depth, 0.0);
+}
+// The fragment's alpha times the transmittance of the particles nearer than it. Its own part
+// is taken out of the sums first, so a lone fragment keeps its whole alpha and two fragments
+// hide each other exactly; with more, the others' absorbance is taken as spread evenly over
+// their mean depth, as wide as their variance says, and the part of it nearer than the
+// fragment hides it. The image is nvforever's moment image, copied into the view's
+// transmission texture before this draw (the frame copy it held is not read again this frame).
+@if(!PREPASS_PIPELINE && NVF_MOMENT_ADD) fn nvf_moment_share(alpha: f32, frag: vec4<f32>) -> f32 {
+    let sums = textureLoad(view_transmission_texture, vec2<i32>(frag.xy), 0).xyz;
+    let absorbance = nvf_moment_absorbance(alpha);
+    let depth = nvf_moment_depth(frag.z);
+    let others = sums.x - absorbance;
+    var seen = 1.0;
+    if others > 0.02 {
+        let mean = (sums.y - absorbance * depth) / others;
+        let spread = sqrt(max((sums.z - absorbance * depth * depth) / others - mean * mean, 0.0)) + 0.004;
+        let nearer = saturate(0.5 + (depth - mean) / (3.4641 * spread));
+        seen = exp(-others * nearer);
+    }
+    return saturate(alpha) * seen;
+}
+
 @if(NVF_RT_SPIKE && !PREPASS_PIPELINE) fn nvf_rt_spike(frag: vec2<f32>) -> vec3<f32> {
     let square = vec2<u32>(frag) / 64u;
     let toward = select(-1.0, 1.0, ((square.x + square.y) & 1u) == 0u);
@@ -2153,5 +2195,10 @@ fn nif_fragment(
         let nvf_fog_black = main_pass_post_lighting_processing(pbr_input, vec4(0.0, 0.0, 0.0, 1.0)).rgb;
         out.nvf_surface_1 = nvf_surface_1m(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_surface_fog_share(nvf_fog_white, nvf_fog_black), nvf_surface_bounce(out.nvf_surface_1), nvf_surface_metallic(out.nvf_surface_1));
     }
+    // [design] Particle moments (the functions above): after every other change to the
+    // colour and the alpha, so the three draws agree on the alpha.
+    @if(!PREPASS_PIPELINE && NVF_MOMENT_HIDE) out.color = vec4(0.0, 0.0, 0.0, out.color.a);
+    @if(!PREPASS_PIPELINE && NVF_MOMENT_WRITE) out.color = nvf_moment_write(out.color.a, in.position.z);
+    @if(!PREPASS_PIPELINE && NVF_MOMENT_ADD) out.color = vec4(out.color.rgb * nvf_moment_share(out.color.a, in.position), 0.0);
     return out;
 }

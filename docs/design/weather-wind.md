@@ -438,6 +438,56 @@ own, every number by eye: summing octaves of single scattering is widely publish
 The Great and Volumetric", SIGGRAPH 2013; Remedy's public description of Alan Wake 2 says only that its fog "approximates
 multiple light scattering" and gives no method, so the method here is ours].
 
+### Particle depth blending (`particle_moments.rs`, `nif_material.wesl`)
+
+The row "particle-depth", off by default also with Advanced weather on. [design] throughout;
+the idea is moment-based order-independent transparency (Münstermann, Krumpen, Klein and
+Peters, "Moment-Based Order-Independent Transparency", 2018), cut down to what one image and
+the engine's existing pipelines hold. None of it was looked at in the running game yet.
+
+**Before, and with the row off.** A particle system is one blended mesh in the sorted
+transparent pass. The sort is per mesh, by one point, so two systems that pass through each
+other are drawn one wholly over the other and swap in one frame.
+
+**With the row on.** Every alpha-blended system of `particles.rs` is drawn three times from the
+same mesh (`NifSurface::moment`, a pipeline key and no shader value):
+
+1. *Moments*, before the transparent pass, into an image of the view's own format: per pixel
+   the sum of each fragment's absorbance `-ln(1 - alpha)`, of that times the depth, and of that
+   times the depth squared. The depth is the octaves of distance past the near plane over 20.
+2. *Hide*, the system's own draw at its place in the sorted pass: no colour, its alpha only. It
+   dims what is behind it; the product of dimmings does not depend on the order, and a pane of
+   glass between two systems is dimmed by the nearer one alone, as before.
+3. *Colour*, after the transparent pass, added: each fragment's colour times its alpha times
+   the transmittance of the particles nearer than it, read from the moments. The fragment's own
+   part is taken out of the sums first; the others' absorbance is taken as an even slab about
+   its mean depth, as wide as its variance says. One and two fragments in a pixel come out
+   exact, more are an estimate, and systems that cross fade through each other.
+
+The colour draw reads the moments through the view's transmission texture, which every NIF
+pipeline already binds: the moment image is copied over the frame copy once the transparent
+pass (and FSR's particle layer, which reads that copy) is done. No bind group layout changed.
+The transparent pass leaves the two added draws out by a skip list
+(`MainTransparentPassSkips`, a patch to the vendored pass: empty, the phase is drawn in one
+call as upstream).
+
+**Where it does not apply.** One sample per pixel and an HDR view only (MSAA, or Light glow
+off: the pipelines take no role and the system is drawn once, as before). Additive and
+multiplied particles do not depend on the order and are untouched. The effect shaders' particles
+(`effect_particles.rs`) use Bevy's own material and are untouched.
+
+**Cost.** Three draws of each blended system where there was one, a full-screen copy per view
+that draws any, and one image of the view's size. Nothing at all while the row is off or no
+blended particle is in view.
+
+**Known limits.** The colour is added after every other transparent shape, so glass nearer than
+smoke does not tint the smoke. The sum of the shares is not renormalised to the pixel's
+coverage, so a deep stack of particles can come out a little brighter or darker than the sorted
+blend. Half-float sums limit how finely two nearby depths are told apart (about 6% of the
+distance).
+
+`NVF_PARTICLE_MOMENTS=log` logs the number of systems paired.
+
 ## 6. Test aids
 
 `NVF_PLAY_TEST_WIND=<0-1>[,<game degrees>]`, `NVF_PLAY_TEST_WIND=sweep[,<seconds>]`;

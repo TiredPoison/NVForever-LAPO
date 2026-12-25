@@ -548,6 +548,7 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             refract: s.refract,
             hard_edges: s.hard_edges,
             shade_light: s.shade_light,
+            moment: 0,
             // No FaceGen: slot 53 holds the height atlas (module notes).
             facegen: false,
             depth_write: s.depth_write,
