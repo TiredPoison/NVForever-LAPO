@@ -5,7 +5,7 @@ note = "the place is grass-instanced's. The numbers are the state at the end of 
 areas = ["renderer", "grass"]
 paths = ["engine/nvforever/src/grass.rs", "engine/nvforever/src/grass.wesl", "engine/nvforever/src/grass_lod.rs", "crates/fnv-world/src/grass.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "12:grass_by_distance.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--graphics-only", "advanced-weather"]
 run_seconds = 20
 expect = [
   { re = 'grass at the end: .* by distance: (?P<n>\d+) plants and', range = [1, 100000000], label = "plants are drawn" },

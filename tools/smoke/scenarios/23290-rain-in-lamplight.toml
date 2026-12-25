@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §4 [design]: lamps near the camera light 
 areas = ["lighting", "weather", "renderer"]
 paths = ["engine/nvforever/src/rain_light.rs", "engine/nvforever/src/rain_light.wesl", "engine/nvforever/src/rain_streaks.rs", "engine/nvforever/src/rain_streaks.wesl", "engine/nvforever/src/rain_impacts.rs", "engine/nvforever/src/rain_impacts.wesl"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_RAIN_LIGHT_LOG = "1", NVF_PLAY_TEST_SHOTS = "18:rain_in_lamplight.png" }
-args = ["--cell", "Novac", "--play", "--no-voice", "--no-messages", "--weather", "NVDLC02ZVRainWeather", "--hour", "0", "--pos=20700,-33217,7100"]
+args = ["--cell", "Novac", "--play", "--no-voice", "--no-messages", "--weather", "NVDLC02ZVRainWeather", "--hour", "0", "--pos=20700,-33217,7100", "--graphics-only", "advanced-weather"]
 run_seconds = 26
 expect = [
   { re = 'rain light: ([1-9]|1[0-6]) lights chosen of [1-9]\d* in reach', label = "lamps light the rain" },

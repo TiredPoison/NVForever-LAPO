@@ -407,6 +407,7 @@ impl GearWet {
         NvfGear {
             wet: Vec4::new(weapon.film, weapon.drops, pipboy.film, pipboy.drops),
             clock: Vec4::new(self.clocks.0 as f32, self.clocks.1 as f32, pipboy.film * SKIN_SHARE, 0.0),
+            screen: Vec4::ZERO,
         }
     }
 }

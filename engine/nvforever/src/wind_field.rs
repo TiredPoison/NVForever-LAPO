@@ -358,18 +358,29 @@ fn tree_sway(place: Vec2, height: f32, time: f32) -> Vec2 {
 
 // The test aids ------------------------------------------------------------------------------
 
-/// The settings page's Advanced weather (graphics.rs `advanced_weather`).
-static ADVANCED: AtomicBool = AtomicBool::new(true);
+/// The settings page's Advanced weather (graphics.rs `advanced_weather`). Off until the settings
+/// say otherwise, as the row is on a fresh install: no frame draws with it before they are read.
+static ADVANCED: AtomicBool = AtomicBool::new(false);
 /// What the setting asks for; [`latch`] makes it so at the start of the next frame, so that
 /// everything drawn in one frame is drawn with the same answer.
-static ASKED: AtomicBool = AtomicBool::new(true);
+static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Switch Advanced weather from the next frame on.
 pub fn set_advanced(on: bool) {
     ASKED.store(on, Ordering::Relaxed);
 }
 
-fn latch() {
+/// At the start of each frame: what the settings ask for becomes what the frame draws with. Where
+/// the settings are in the world ([`crate::graphics::Graphics`]: every run of the game) they are
+/// read here, so the first frame already has the stored row and the command line's answer
+/// (`graphics::apply` runs in `Update`, a frame too late for it, #8786's review); the actors'
+/// living drops follow at the same moment. Without them (a test's bare app) what
+/// [`set_advanced`] was told stands.
+fn latch(graphics: Option<Res<crate::graphics::Graphics>>) {
+    if let Some(g) = graphics.as_deref() {
+        ASKED.store(g.advanced_weather, Ordering::Relaxed);
+        crate::actor_wet::set_droplets(g.actor_droplets);
+    }
     ADVANCED.store(ASKED.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 

@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §2 [design]: in a dust storm (HVDustStorm
 areas = ["renderer", "grass", "weather"]
 paths = ["engine/nvforever/src/wind_field.rs", "engine/nvforever/src/wind_field.wesl", "engine/nvforever/src/tree.rs", "engine/nvforever/src/tree.wesl", "engine/nvforever/src/grass.rs", "engine/nvforever/src/grass.wesl", "engine/nvforever/src/cloud_shadows.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "12:wind_storm.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "HVDustStorm"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "HVDustStorm", "--graphics-only", "advanced-weather"]
 run_seconds = 20
 expect = [
   { re = 'wind: the weather, at the fixed heading gives heading 120 deg .*, strength 0\.\d+; gusts \d+ units/s, .*cloud clock x(?P<n>[\d.]+)$', range = [1.4, 1.8], label = "the storm's wind, and the clouds hurrying with it" },

@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §4 [design]: rain strikes the open ground
 areas = ["sky", "weather", "renderer"]
 paths = ["engine/nvforever/src/rain_impacts.rs", "engine/nvforever/src/rain_impacts.wesl", "engine/nvforever/src/rain_wet.rs", "engine/nvforever/src/rain_wet.wesl", "engine/nvforever/src/rain_cover.rs", "engine/nvforever/src/rain_cover.wesl", "engine/nvforever/src/rain_cover_gpu.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "18:rain_strikes_and_wets.png" }
-args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "NVDLC02ZVRainWeather", "--no-voice", "--no-messages", "--pos=-67450,1950,8500", "--heading", "240", "--pitch", "-22"]
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "NVDLC02ZVRainWeather", "--no-voice", "--no-messages", "--pos=-67450,1950,8500", "--heading", "240", "--pitch", "-22", "--graphics-only", "advanced-weather"]
 run_seconds = 28
 expect = [
   { re = 'rain impacts: \d+ slots, storm 0\.\d\d', label = "the rain strikes the ground" },

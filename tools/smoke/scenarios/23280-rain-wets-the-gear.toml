@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §4 [design]: rain falls from the clouds d
 areas = ["sky", "weather", "renderer"]
 paths = ["engine/nvforever/src/gear_wet.rs", "engine/nvforever/src/gear_wet.wesl", "engine/nvforever/src/rain_haze.rs", "engine/nvforever/src/cloud_flash.rs", "engine/nvforever/src/cloud_flash.wesl", "engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_material.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_CONTROL = "5:weapon", NVF_RAIN_HAZE = "log", NVF_PLAY_TEST_SHOTS = "24:rain_wets_the_gear.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--weather", "NVDLC02ZVRainWeather", "--hour", "12", "--pos=-67450,1950,8500", "--heading", "240", "--pitch", "-4"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--weather", "NVDLC02ZVRainWeather", "--hour", "12", "--pos=-67450,1950,8500", "--heading", "240", "--pitch", "-4", "--graphics-only", "advanced-weather"]
 run_seconds = 32
 expect = [
   { re = 'rain at each stage: weather 1\.00, .*cells carried by the (archetype march|refined march|cloud layers)', label = "the rain's cells go with the clouds drawn" },

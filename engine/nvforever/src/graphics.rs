@@ -54,12 +54,12 @@
 //! - **Heat haze** (`heat-haze`, a prototype, off in both presets): the far ground near the
 //!   horizon shimmers slightly on hot clear days, by the sun and the live weather
 //!   (`heat_haze.rs`).
-//! - **Advanced weather** (`advanced-weather`, on in both presets; `no-advanced-weather` turns it
-//!   off): one wind for clouds, rain, trees, bushes and grass, storms that blow like storms, rain
+//! - **Advanced weather** (`advanced-weather`, an experiment, off in both presets;
+//!   `no-advanced-weather` is still taken): one wind for clouds, rain, trees, bushes and grass, storms that blow like storms, rain
 //!   that falls from its clouds and stops at roofs, and plants drawn simpler with distance
 //!   (`wind_field.rs`, `rain_haze.rs`, docs/design/weather-wind.md).
-//! - **Droplets on characters** (`actor-droplets`, on in both presets; `no-actor-droplets` turns
-//!   it off; needs Advanced weather): the rain collects as drops on the player's body, people and
+//! - **Droplets on characters** (`actor-droplets`, on once Advanced weather is; `no-actor-droplets`
+//!   turns it off; needs Advanced weather): the rain collects as drops on the player's body, people and
 //!   creatures that appear, grow, sit and fade, and beads run down their steep faces; off, they
 //!   keep a film and one still bead pattern (`actor_wet.rs` `droplets`, `actor_wet.wesl`).
 //! - **Desert haze** (`desert-haze`, off in every preset): a thin dust haze added to the
@@ -241,12 +241,13 @@ pub struct Graphics {
     pub terrain_shadows: bool,
     /// Heat haze at distance (heat_haze.rs; a prototype, off in both presets) [design].
     pub heat_haze: bool,
-    /// The shared wind and what goes with it (wind_field.rs `advanced`; on in both presets)
-    /// [design].
+    /// The shared wind and what goes with it (wind_field.rs `advanced`; an experiment, off in
+    /// both presets) [design].
     pub advanced_weather: bool,
     /// With Advanced weather on, the actors' water lives: drops in two layers that come, grow,
     /// sit and fade, and beads running down steep faces (actor_wet.rs `droplets`); off, the film
-    /// and the still beads alone. On in both presets [design].
+    /// and the still beads alone. On in both presets, where it shows only once Advanced weather
+    /// is switched on [design].
     pub actor_droplets: bool,
     /// A dust haze in the weather's fog (haze.rs; off in every preset) [design, #2675].
     pub desert_haze: bool,
@@ -472,9 +473,9 @@ impl Graphics {
             terrain_shadows: false,
             // Off in both looks: a prototype of our own [design].
             heat_haze: false,
-            // On in both looks [design; the maintainer's call].
-            advanced_weather: true,
-            // On in both looks, as Advanced weather it lives under [design].
+            // Off in both looks: an experiment, switched on from its row [design].
+            advanced_weather: false,
+            // On in both looks, and seen once Advanced weather, which it lives under, is [design].
             actor_droplets: true,
             // Off in every preset: an addition of our own [design, #2675].
             desert_haze: false,
@@ -661,7 +662,7 @@ impl Graphics {
             (self.cloud_shadows, "cloud shadows"),
             (self.terrain_shadows, "terrain shadows"),
             (self.heat_haze, "heat haze"),
-            (!self.advanced_weather, "no advanced weather"),
+            (self.advanced_weather, "advanced weather"),
             // Needs Advanced weather: named only where it would show.
             (self.advanced_weather && !self.actor_droplets, "no droplets on characters"),
             (self.desert_haze, "desert haze"),
@@ -2606,31 +2607,33 @@ mod tests {
     }
 
     #[test]
-    fn advanced_weather_is_on_in_both_looks_and_can_be_switched_off() {
-        assert!(Graphics::preset(Preset::Vanilla).advanced_weather && Graphics::preset(Preset::Enhanced).advanced_weather);
+    fn advanced_weather_is_off_in_both_looks_and_has_its_own_key() {
+        assert!(!Graphics::preset(Preset::Vanilla).advanced_weather && !Graphics::preset(Preset::Enhanced).advanced_weather);
         assert_eq!(Graphics::preset(Preset::Vanilla).describe(), "light glow");
-        let off = Graphics::only(&["no-advanced-weather".into()]).expect("no-advanced-weather");
-        assert!(!off.advanced_weather);
-        assert_eq!(off.describe(), "light glow, no advanced weather");
+        let on = Graphics::only(&["advanced-weather".into()]).expect("advanced-weather");
+        assert!(on.advanced_weather);
+        assert_eq!(on.describe(), "light glow, advanced weather");
         let mut g = Graphics::preset(Preset::Vanilla);
-        *g.switch("advanced-weather").expect("settings key") = false;
-        assert_eq!(g, off);
-        assert!(Graphics::only(&["advanced-weather".into()]).expect("advanced-weather").advanced_weather);
+        *g.switch("advanced-weather").expect("settings key") = true;
+        assert_eq!(g, on);
+        // Older command lines named it to switch it off: still taken, and the last named wins.
+        assert_eq!(Graphics::only(&["no-advanced-weather".into()]).expect("no-advanced-weather"), Graphics::preset(Preset::Vanilla));
+        assert!(!Graphics::only(&["advanced-weather".into(), "no-advanced-weather".into()]).expect("both").advanced_weather);
     }
 
     #[test]
     fn actor_droplets_are_on_in_both_looks_and_can_be_switched_off() {
         assert!(Graphics::preset(Preset::Vanilla).actor_droplets && Graphics::preset(Preset::Enhanced).actor_droplets);
-        let off = Graphics::only(&["no-actor-droplets".into()]).expect("no-actor-droplets");
+        let off = Graphics::only(&["advanced-weather".into(), "no-actor-droplets".into()]).expect("no-actor-droplets");
         assert!(!off.actor_droplets && off.advanced_weather);
-        assert_eq!(off.describe(), "light glow, no droplets on characters");
-        let mut g = Graphics::preset(Preset::Vanilla);
+        assert_eq!(off.describe(), "light glow, advanced weather, no droplets on characters");
+        let mut g = Graphics::only(&["advanced-weather".into()]).expect("advanced-weather");
         *g.switch("actor-droplets").expect("settings key") = false;
         assert_eq!(g, off);
         assert!(Graphics::only(&["actor-droplets".into()]).expect("actor-droplets").actor_droplets);
         // Without Advanced weather the row cannot show, so the line does not name it.
-        let both = Graphics::only(&["no-advanced-weather".into(), "no-actor-droplets".into()]).expect("both off");
-        assert_eq!(both.describe(), "light glow, no advanced weather");
+        let alone = Graphics::only(&["no-actor-droplets".into()]).expect("droplets off alone");
+        assert_eq!(alone.describe(), "light glow");
     }
 
     #[test]

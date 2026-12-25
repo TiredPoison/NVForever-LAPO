@@ -1,13 +1,12 @@
 [[scenario]]
 name = "advanced-weather-off"
-source = "docs/design/weather-wind.md [design]: with the Advanced weather setting off nothing of it draws, a thunderstorm weather included"
+source = "docs/design/weather-wind.md [design]: with the Advanced weather setting off, as it is on a fresh install, nothing of it draws, a thunderstorm weather included"
 areas = ["renderer", "weather"]
 paths = ["engine/nvforever/src/wind_field.rs", "engine/nvforever/src/rain_haze.rs", "engine/nvforever/src/rain_streaks.rs", "engine/nvforever/src/rain_impacts.rs", "engine/nvforever/src/rain_wet.rs", "engine/nvforever/src/gear_wet.rs", "engine/nvforever/src/rain_light.rs", "engine/nvforever/src/cloud_flash.rs", "engine/nvforever/src/weather_fx.rs", "engine/nvforever/src/plant_lod.rs", "engine/nvforever/src/tree_lod.rs", "engine/nvforever/src/graphics.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "16:advanced_weather_off.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "NVDLC02ZVRainWeather", "--graphics-only", "no-advanced-weather"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "NVDLC02ZVRainWeather"]
 run_seconds = 24
 expect = [
-  { text = "no advanced weather", label = "the switch is read" },
   { text = "(whole: Advanced weather off", label = "every placed plant is drawn whole" },
 ]
 forbid = [

@@ -252,7 +252,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 58] = [
+pub const TABLE: [(&str, Entry); 64] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -287,10 +287,6 @@ pub const TABLE: [(&str, Entry); 58] = [
     // (GTX 1050) [observed].
     // Slice 2, each: Off at Low, Medium and Steam Deck.
     ("heat-haze", effect(FREE)),
-    // On in both looks (the wind, the rain, plants by distance), unmeasured: kept.
-    ("advanced-weather", Entry::AtMost(FREE)),
-    // On in both looks (the actors' living drops, with Advanced weather), unmeasured: kept.
-    ("actor-droplets", Entry::AtMost(FREE)),
     ("desert-haze", effect(FREE)),
     // Off in both looks; +4.9 ms (GTX 1050), +2.3 ms GPU (780M) [observed].
     // Slice 2: Off at Low, Medium and Steam Deck.
@@ -326,6 +322,19 @@ pub const TABLE: [(&str, Entry); 58] = [
     // On in both looks (the original's picture), unmeasured: kept.
     ("eye-adaptation", Entry::AtMost(FREE)),
     ("neon-glow", Entry::AtMost(FREE)),
+    // Advanced Weather. Off in both looks (an experiment: the wind, the rain, plants by
+    // distance), unmeasured.
+    // Slice 2: Off at Low, Medium and Steam Deck.
+    ("advanced-weather", effect(FREE)),
+    // Its own rows, each seen only with it on (weather_options.rs; actor_wet.rs): no cost
+    // without it, unmeasured with it: kept.
+    ("actor-droplets", Entry::AtMost(FREE)),
+    ("actor-streams", Entry::AtMost(FREE)),
+    ("pipboy-droplets", Entry::AtMost(FREE)),
+    ("cloud-lightning", Entry::AtMost(FREE)),
+    ("local-wind", Entry::AtMost(FREE)),
+    ("ground-effects", Entry::AtMost(FREE)),
+    ("weather-audio-volume", Entry::AtMost(FREE)),
     // Water. On in Enhanced, unmeasured: kept.
     ("water-reflections", effect(FREE)),
     ("water-mirror", Entry::Files),

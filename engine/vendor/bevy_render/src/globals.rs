@@ -24,7 +24,8 @@ impl Plugin for GlobalsPlugin {
                 .init_resource::<NvfWind>()
                 .init_resource::<NvfGear>()
                 .init_resource::<NvfActorWet>()
-                .add_systems(ExtractSchedule, (extract_frame_count, extract_time, extract_nvf_wind, extract_nvf_gear, extract_nvf_actor_wet))
+                .init_resource::<NvfLocalWind>()
+                .add_systems(ExtractSchedule, (extract_frame_count, extract_time, extract_nvf_wind, extract_nvf_gear, extract_nvf_actor_wet, extract_nvf_local_wind))
                 .add_systems(
                     Render,
                     prepare_globals_buffer.in_set(RenderSystems::PrepareResources),
@@ -70,6 +71,37 @@ fn extract_nvf_actor_wet(mut target: ResMut<NvfActorWet>, actors: Extract<Option
     }
 }
 
+/// NVForever: the local wind's table copied only in a frame it changed (nvforever local_wind.rs
+/// writes it with `set_if_neq`; with the Local gusts row off or no source alive it stays at zero
+/// and unchanged): no copy and no command while it holds.
+fn extract_nvf_local_wind(mut target: ResMut<NvfLocalWind>, sources: Extract<Option<Res<NvfLocalWind>>>) {
+    if let Some(sources) = sources.as_ref() {
+        if sources.is_changed() {
+            *target = **sources;
+        }
+    }
+}
+
+/// NVForever: the most local wind sources alive at once ([`NvfLocalWind::sources`] holds two
+/// vectors each; globals.wesl `nvf_local_wind` has twice as many vectors).
+pub const NVF_LOCAL_WIND_SOURCES: usize = 8;
+
+/// NVForever: the short-lived pushes of air about the player (nvforever local_wind.rs: a shot, a
+/// blast, a swing, a creature on the move), read by the plants', the grass's and the trees'
+/// vertex stages beside the weather's wind. Written with the frame's globals, so no material
+/// changes as a source is born and fades.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct NvfLocalWind {
+    /// Source k: vector 2k is its place (xyz, Bevy world) and reach (w, world units; 0: no
+    /// source); vector 2k + 1 its push (xyz: the way and the speed it gives the air at its
+    /// place, world units a second, for a source that blows one way; zero for one that blows
+    /// outwards) and w its kind and strength packed (nvforever local_wind.rs `pack`).
+    pub sources: [Vec4; 2 * NVF_LOCAL_WIND_SOURCES],
+    /// x: how many sources are alive (0: the shaders' first test skips everything); y: the
+    /// largest strength of any (0-1); z, w unused.
+    pub info: Vec4,
+}
+
 /// NVForever: the vectors of [`NvfActorWet::slots`], two actor slots each (nvforever
 /// actor_wet.rs `SLOTS` is twice this; globals.wesl `nvf_actor` has as many).
 pub const NVF_ACTOR_PAIRS: usize = 16;
@@ -98,6 +130,9 @@ pub struct NvfGear {
     /// x: the drops' clock, y: the streaks' clock (each wrapped where its pattern repeats);
     /// z: the arms' film; w unused.
     pub clock: Vec4,
+    /// The Pip-Boy's screen glass (nvforever gear_wet.rs; 0 with the Droplets on the Pip-Boy
+    /// screen row off): x its drops, y its runs (0-1 each); z, w unused.
+    pub screen: Vec4,
 }
 
 /// NVForever: the wind every plant, tree and raindrop is drawn with this frame and was drawn
@@ -140,9 +175,13 @@ pub struct GlobalsUniform {
     /// NVForever: [`NvfGear`]'s fields.
     nvf_gear: Vec4,
     nvf_gear_clock: Vec4,
+    nvf_gear_screen: Vec4,
     /// NVForever: [`NvfActorWet`]'s fields.
     nvf_actor_info: Vec4,
     nvf_actor: [Vec4; NVF_ACTOR_PAIRS],
+    /// NVForever: [`NvfLocalWind`]'s fields.
+    nvf_local_wind_info: Vec4,
+    nvf_local_wind: [Vec4; 2 * NVF_LOCAL_WIND_SOURCES],
     weather_params: Vec4,
     weather_grid: Vec4,
     weather_cells: [[UVec4; 16]; 16],
@@ -166,9 +205,9 @@ pub struct SurfaceField {
 }
 
 /// NVForever: the words at the head of the uniform that a frame with no weather grid writes: the
-/// four upstream words, then the wind's four vectors, the gear's two, the actors' one and their
-/// [`NVF_ACTOR_PAIRS`].
-const NVF_HEAD_WORDS: usize = 4 + 4 * (7 + NVF_ACTOR_PAIRS);
+/// four upstream words, then the wind's four vectors, the gear's three, the actors' one and their
+/// [`NVF_ACTOR_PAIRS`], the local wind's one and its two a source.
+const NVF_HEAD_WORDS: usize = 4 + 4 * (8 + NVF_ACTOR_PAIRS + 1 + 2 * NVF_LOCAL_WIND_SOURCES);
 
 /// The buffer containing the [`GlobalsUniform`]
 #[derive(Resource, Default)]
@@ -185,6 +224,7 @@ fn prepare_globals_buffer(
     wind: Res<NvfWind>,
     gear: Res<NvfGear>,
     actors: Res<NvfActorWet>,
+    local_wind: Res<NvfLocalWind>,
     weather: Res<SurfaceWeather>,
     field: Option<Res<SurfaceField>>,
 ) {
@@ -199,6 +239,7 @@ fn prepare_globals_buffer(
     buffer.nvf_weather = wind.weather;
     buffer.nvf_gear = gear.wet;
     buffer.nvf_gear_clock = gear.clock;
+    buffer.nvf_gear_screen = gear.screen;
     // NVForever: the actors' 272 bytes are copied into the kept uniform only when the table
     // changed. They still ride the one globals write below, which upstream makes every frame for
     // the time anyway: no extra write, binding or buffer, only those bytes in it.
@@ -206,14 +247,21 @@ fn prepare_globals_buffer(
         buffer.nvf_actor_info = actors.info;
         buffer.nvf_actor = actors.slots;
     }
+    // The same for the local wind's 272 bytes.
+    if local_wind.is_changed() {
+        buffer.nvf_local_wind_info = local_wind.info;
+        buffer.nvf_local_wind = local_wind.sources;
+    }
     // [design] On frames with no weather grid only the head changes: the original four words and
     // NVForever's wind, gear and actor vectors behind them. Allocate once through encase, and
     // clear the full tail once after deactivation.
     if field.is_none() && buffer.weather_params.w == 0. {
         let mut head = [0u32; NVF_HEAD_WORDS];
         head[..4].copy_from_slice(&[buffer.time.to_bits(), buffer.delta_time.to_bits(), buffer.frame_count, buffer.surface_weather]);
-        let vectors = [buffer.nvf_wind, buffer.nvf_previous_wind, buffer.nvf_drift, buffer.nvf_weather, buffer.nvf_gear, buffer.nvf_gear_clock, buffer.nvf_actor_info];
-        for (words, vector) in head[4..].chunks_exact_mut(4).zip(vectors.iter().chain(buffer.nvf_actor.iter())) {
+        // In the uniform's own order.
+        let before = [buffer.nvf_wind, buffer.nvf_previous_wind, buffer.nvf_drift, buffer.nvf_weather, buffer.nvf_gear, buffer.nvf_gear_clock, buffer.nvf_gear_screen, buffer.nvf_actor_info];
+        let vectors = before.iter().chain(buffer.nvf_actor.iter()).chain(std::iter::once(&buffer.nvf_local_wind_info)).chain(buffer.nvf_local_wind.iter());
+        for (words, vector) in head[4..].chunks_exact_mut(4).zip(vectors) {
             for (word, value) in words.iter_mut().zip(vector.to_array()) {
                 *word = value.to_bits();
             }

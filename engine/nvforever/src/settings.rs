@@ -1980,16 +1980,17 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             |w| w.resource::<Graphics>().heat_haze,
             |w, on| w.resource_mut::<Graphics>().heat_haze = on,
         ),
-        // On in both looks: wind_field.rs, grass_lod.rs, rain_haze.rs (docs/design/weather-wind.md).
+        // Off in both looks, an experiment: wind_field.rs, grass_lod.rs, rain_haze.rs
+        // (docs/design/weather-wind.md). Its own rows follow it (`register_weather_rows`).
         (
             "advanced-weather",
-            "Advanced weather",
+            "Advanced weather (experimental)",
             "On: one wind moves clouds, rain, trees, bushes and grass; storms hit hard, rain falls from its clouds and stops at roofs, far plants are drawn simpler. Not in the original.",
             "--graphics-only",
             |w| w.resource::<Graphics>().advanced_weather,
             |w, on| w.resource_mut::<Graphics>().advanced_weather = on,
         ),
-        // On in both looks; greyed without Advanced weather (settings_layout::NEEDS):
+        // On once Advanced weather is; greyed without it (settings_layout::NEEDS):
         // actor_wet.rs `droplets`, actor_wet.wesl.
         (
             "actor-droplets",
@@ -2212,6 +2213,62 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         shafts_status(w.get_resource::<AirWanted>().is_some_and(|a| a.0), aid, w.get_resource::<AirStrengthSetting>().copied().unwrap_or_default().0)
     });
     add_setting(app, Setting::slider(VOLUMETRIC_LIGHT_STRENGTH_KEY, GROUP_GRAPHICS, "Volumetric light strength", VOLUMETRIC_LIGHT_STRENGTH_NOTE, air_strength_slider()));
+    register_weather_rows(app);
+}
+
+/// The Advanced weather category's own rows beside `advanced-weather` and `actor-droplets`
+/// (weather_options.rs): five switches and the weather's volume, each greyed while Advanced
+/// weather is off (`settings_layout::NEEDS`) and none with a command-line switch. (key, label,
+/// note) [design: NVForever's own].
+pub(crate) const WEATHER_ROWS: [(crate::weather_options::Choice, &str, &str); 5] = [
+    (
+        crate::weather_options::Choice::ActorStreams,
+        "Water streams on characters",
+        "On: in the rain, water gathers and runs down people and creatures whatever they wear, not only where it stands deepest. Needs Advanced weather. Not in the original.",
+    ),
+    (
+        crate::weather_options::Choice::PipboyDroplets,
+        "Droplets on the Pip-Boy screen",
+        "On: rain beads and runs on the Pip-Boy's screen glass and bends the picture under each drop. Needs Advanced weather. Not in the original.",
+    ),
+    (
+        crate::weather_options::Choice::CloudLightning,
+        "Lightning inside clouds",
+        "On: a lightning flash lights its cloud from within and from behind, bright at thin edges and dim through thick cloud. Needs Advanced weather. Not in the original.",
+    ),
+    (
+        crate::weather_options::Choice::LocalWind,
+        "Local gusts",
+        "On: shots, explosions, swings and creatures on the move stir the air near them: grass, plants, smoke and dust answer, over the weather's wind. Needs Advanced weather. Not in the original.",
+    ),
+    (
+        crate::weather_options::Choice::GroundEffects,
+        "Ground effects",
+        "On: the ground near you shapes small effects: mist in hollows and over water, dust on dry soil, splashes in rain, insects by plants. Needs Advanced weather. Not in the original.",
+    ),
+];
+
+/// The Weather audio volume row's note.
+pub(crate) const WEATHER_AUDIO_VOLUME_NOTE: &str = "How loud rain, wind and thunder are beside the other sounds: 100% is each sound's own loudness, 0% silent. Needs Advanced weather.";
+
+/// Registers [`WEATHER_ROWS`] and the volume's slider (0 to 100 % in steps of 5 %).
+fn register_weather_rows(app: &mut App) {
+    use crate::weather_options::{self as options, Choice};
+    // One pair of plain functions per row: `Setting` keeps function pointers, not closures
+    // that capture which row they are.
+    type Pair = (fn(&World) -> bool, fn(&mut World, bool));
+    let pairs: [Pair; 5] = [
+        (|_| options::row(Choice::ActorStreams), |_, on| options::set_row(Choice::ActorStreams, on)),
+        (|_| options::row(Choice::PipboyDroplets), |_, on| options::set_row(Choice::PipboyDroplets, on)),
+        (|_| options::row(Choice::CloudLightning), |_, on| options::set_row(Choice::CloudLightning, on)),
+        (|_| options::row(Choice::LocalWind), |_, on| options::set_row(Choice::LocalWind, on)),
+        (|_| options::row(Choice::GroundEffects), |_, on| options::set_row(Choice::GroundEffects, on)),
+    ];
+    for ((choice, label, note), (get, set)) in WEATHER_ROWS.into_iter().zip(pairs) {
+        add_setting(app, Setting { key: choice.key(), group: GROUP_GRAPHICS, label, note, switches: "", get, set, slider: None });
+    }
+    let volume = Slider { get: |_| options::audio_volume_row(), set: |_, v| options::set_audio_volume(v), min: 0.0, step: options::AUDIO_VOLUME_STEP, shown: None };
+    add_setting(app, Setting::slider(options::AUDIO_VOLUME_KEY, GROUP_GRAPHICS, "Weather audio volume", WEATHER_AUDIO_VOLUME_NOTE, volume));
 }
 
 /// Why the Sun shafts row cannot apply: the light in the air is wanted (so drawn on this device)
@@ -4446,6 +4503,12 @@ dlss-model=Preset K
             ("heat-haze", &["--graphics-only"]),
             ("advanced-weather", &["--graphics-only"]),
             ("actor-droplets", &["--graphics-only"]),
+            ("actor-streams", &[]),
+            ("pipboy-droplets", &[]),
+            ("cloud-lightning", &[]),
+            ("local-wind", &[]),
+            ("ground-effects", &[]),
+            (crate::weather_options::AUDIO_VOLUME_KEY, &[]),
             ("desert-haze", &["--graphics", "--graphics-only"]),
             ("volumetric-clouds", &["--graphics-only"]),
             (crate::cloud_height::KEY, &[]),

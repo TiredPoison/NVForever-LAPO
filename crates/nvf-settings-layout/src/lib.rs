@@ -379,7 +379,10 @@ pub const SECTIONS: &[Section] = &[
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
     section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "no-interior-sun-shadows", "cloud-shadows", "terrain-shadows", "light-shadows"]),
-    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "cloud-height", "advanced-weather", "actor-droplets", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "legacy-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
+    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "cloud-height", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "legacy-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
+    // Advanced weather (an experiment, off on a fresh install) and what only it draws or sounds:
+    // its switch first, then its own rows, greyed while it is off (`NEEDS`).
+    section("Graphics", Some("Advanced Weather"), &["advanced-weather", "actor-droplets", "actor-streams", "pipboy-droplets", "cloud-lightning", "local-wind", "ground-effects", "weather-audio-volume"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
     section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "texture-size", "texture-streaming", "anisotropic", "authored-materials", "authored-reflections", "screen-space-reflections", "screen-space-reflections-reach", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
     // Co-op: its switch, its networking (docs/design/coop-networking.md Â§10), then what only
@@ -1252,6 +1255,13 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("volumetric-light-strength", "volumetric-light", "Needs Volumetric Light."),
     // The actors' living drops are part of Advanced weather's rain (nvforever actor_wet.rs).
     ("actor-droplets", "advanced-weather", "Needs Advanced Weather."),
+    // Its other rows (nvforever weather_options.rs): each draws or sounds only with it on.
+    ("actor-streams", "advanced-weather", "Needs Advanced Weather."),
+    ("pipboy-droplets", "advanced-weather", "Needs Advanced Weather."),
+    ("cloud-lightning", "advanced-weather", "Needs Advanced Weather."),
+    ("local-wind", "advanced-weather", "Needs Advanced Weather."),
+    ("ground-effects", "advanced-weather", "Needs Advanced Weather."),
+    ("weather-audio-volume", "advanced-weather", "Needs Advanced Weather."),
     // #4727 part B: the cloud base's height moves only the archetype clouds, drawn with
     // Volumetric clouds on under Physical lighting (the game's page also by its own rule,
     // nvforever settings.rs `cloud_height_status`, which follows this run's Physical lighting).

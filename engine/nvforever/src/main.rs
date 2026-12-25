@@ -360,6 +360,7 @@ mod night_sky;
 mod start_times;
 mod sun_visibility;
 mod weather_fx;
+mod weather_options;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod weather_preview;
 mod limping;

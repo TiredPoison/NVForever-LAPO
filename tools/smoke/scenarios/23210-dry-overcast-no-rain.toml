@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §4 [design]: a weather that is not marked
 areas = ["sky", "weather", "renderer"]
 paths = ["engine/nvforever/src/rain_haze.rs", "engine/nvforever/src/rain_haze.wesl", "engine/nvforever/src/rain_streaks.rs", "engine/nvforever/src/rain_streaks.wesl", "engine/nvforever/src/rain_impacts.rs", "engine/nvforever/src/rain_wet.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_WIND = "1" }
-args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "HVDustStorm", "--no-voice", "--no-messages"]
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "HVDustStorm", "--no-voice", "--no-messages", "--graphics-only", "advanced-weather"]
 run_seconds = 15
 expect = [
   { text = "distant rain: off (nothing falls)", label = "nothing falls" },

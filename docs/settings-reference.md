@@ -1945,35 +1945,6 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
 - Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/cloud_height.rs)
 
-### `advanced-weather`: Advanced weather
-
-- On the page: On: one wind moves clouds, rain, trees, bushes and grass; storms hit hard, rain
-  falls from its clouds and stops at roofs, far plants are drawn simpler. Not in the original.
-- In full: On: the weather's wind carries gusts over the land, and grass, shrubs, bushes, trees
-  and placed plants all lean to the same gust while the clouds go the same way, faster in a hard
-  wind. A rainy weather with lightning blows like a storm whatever its record's wind, with driving
-  rain. Rain leans with the wind, is not drawn under roofs, strikes the ground and the water,
-  leaves the land wet for a while, and hangs as grey shafts under dense cloud in the distance. Grass, shrubs and bushes are drawn with fewer triangles the farther off
-  they are. Off: each of these as it was without it. On in both presets; not in the original.
-- Command-line switches: `--graphics-only` (`no-advanced-weather` turns it off)
-- More: docs/design/weather-wind.md
-- Registered in `engine/nvforever/src/settings.rs`
-
-### `actor-droplets`: Droplets on characters
-
-- On the page: On: rain collects as drops on the player, people and creatures, beads up and
-  runs down them. Needs Advanced weather. Not in the original.
-- In full: On: on the player's body seen from behind, on people and on creatures, drops of rain
-  appear small, grow, sit and fade in two layers half a life apart, a few slide off steep
-  faces, and where much water stands beads run down them, as on placed objects in the rain;
-  more on metal and leather, few on cloth, none in hair. Off: they keep the wet film and one
-  still pattern of beads, as before. It applies at once. Greyed while Advanced weather is off
-  ("Needs Advanced Weather."), whose rain it is part of. On in both presets; not in the
-  original.
-- Command-line switches: `--graphics-only` (`no-actor-droplets` turns it off)
-- More: docs/design/weather-wind.md
-- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/actor_wet.rs)
-
 ### `light-shafts`: Sun shafts
 
 - On the page: On: sunlight streams past what stands in front of the sun, stronger the
@@ -2272,6 +2243,108 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
+
+## Graphics › Advanced Weather
+
+An experiment, off on a fresh install. The first row switches it on; the rows after it choose
+its parts and are greyed while it is off ("Needs Advanced Weather.").
+
+### `advanced-weather`: Advanced weather (experimental)
+
+- On the page: On: one wind moves clouds, rain, trees, bushes and grass; storms hit hard, rain
+  falls from its clouds and stops at roofs, far plants are drawn simpler. Not in the original.
+- In full: On: the weather's wind carries gusts over the land, and grass, shrubs, bushes, trees
+  and placed plants all lean to the same gust while the clouds go the same way, faster in a hard
+  wind. A rainy weather with lightning blows like a storm whatever its record's wind, with driving
+  rain. Rain leans with the wind, is not drawn under roofs, strikes the ground and the water,
+  leaves the land wet for a while, and hangs as grey shafts under dense cloud in the distance.
+  Grass, shrubs and bushes are drawn with fewer triangles the farther off they are. Off: each of
+  these as it was without it. Off in both presets; not in the original.
+- Command-line switches: `--graphics-only` (`advanced-weather` turns it on; the older
+  `no-advanced-weather` is still taken)
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `actor-droplets`: Droplets on characters
+
+- On the page: On: rain collects as drops on the player, people and creatures, beads up and
+  runs down them. Needs Advanced weather. Not in the original.
+- In full: On: on the player's body seen from behind, on people and on creatures, drops of rain
+  appear small, grow, sit and fade in two layers half a life apart, a few slide off steep
+  faces, and where much water stands beads run down them, as on placed objects in the rain;
+  more on metal and leather, few on cloth, none in hair. Off: they keep the wet film and one
+  still pattern of beads, as before. It applies at once. Greyed while Advanced weather is off
+  ("Needs Advanced Weather."), whose rain it is part of. On once Advanced weather is; not in
+  the original.
+- Command-line switches: `--graphics-only` (`no-actor-droplets` turns it off)
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/actor_wet.rs)
+
+### `actor-streams`: Water streams on characters
+
+- On the page: On: in the rain, water gathers and runs down people and creatures whatever they
+  wear, not only where it stands deepest. Needs Advanced weather. Not in the original.
+- In full: On: the runs of water down a character's steep faces start from the water that has
+  fallen on the character as a whole, so cloth, hide and plain outfits show them too, thinner
+  than leather, skin and metal do. Off: runs only where a material holds much water, as before
+  the row. Needs Droplets on characters for the runs to move. It applies at once.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
+### `pipboy-droplets`: Droplets on the Pip-Boy screen
+
+- On the page: On: rain beads and runs on the Pip-Boy's screen glass and bends the picture
+  under each drop. Needs Advanced weather. Not in the original.
+- In full: On: with the Pip-Boy raised in the rain, drops sit on its screen and a few run down
+  it; the menu under a drop is drawn slightly displaced, as through a lens, with a small bright
+  edge. They dry as the rest of the Pip-Boy does, faster under a roof. Off: the screen stays
+  dry, as before the row. It applies at once.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
+### `cloud-lightning`: Lightning inside clouds
+
+- On the page: On: a lightning flash lights its cloud from within and from behind, bright at
+  thin edges and dim through thick cloud. Needs Advanced weather. Not in the original.
+- In full: On: the glow of a flash follows the cloud between it and the eye: cloud in front of
+  the flash is lit from behind and glows at its thin rims, cloud behind it is lit on its face.
+  Off: the flash's glow as before the row. How often lightning strikes is the weather's own.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
+### `local-wind`: Local gusts
+
+- On the page: On: shots, explosions, swings and creatures on the move stir the air near them:
+  grass, plants, smoke and dust answer, over the weather's wind. Needs Advanced weather. Not in
+  the original.
+- In full: On: a short-lived push of air is left where a gun fires, a blast goes off, a weapon
+  is swung or a creature runs; grass and plants near it bend away and spring back, and smoke,
+  dust and sparks there are carried with it. It fades in about a second and never changes the
+  weather's own wind, the clouds or the rain. Off: none.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
+### `ground-effects`: Ground effects
+
+- On the page: On: the ground near you shapes small effects: mist in hollows and over water,
+  dust on dry soil, splashes in rain, insects by plants. Needs Advanced weather. Not in the
+  original.
+- In full: On: a few points about the player are measured each frame (the ground's height and
+  kind, water, a roof overhead), and small effects are placed by what they find: low mist over
+  water and in hollows on a cool calm morning, dust lifted from dry soil in a hard wind,
+  insects over plants on a warm calm day; none under a roof. Off: none.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
+
+### `weather-audio-volume`: Weather audio volume
+
+- On the page: How loud rain, wind and thunder are beside the other sounds: 100% is each sound's
+  own loudness, 0% silent. Needs Advanced weather.
+- In full: A slider from 0 to 100 % in steps of 5 %. It scales the rain's and the wind's loops
+  and each thunderclap, under the Master and Effects volumes. With Advanced weather off the
+  sounds play as they always did, whatever the slider holds.
+- More: docs/design/weather-wind.md
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/weather_options.rs)
 
 ## Graphics › Water
 

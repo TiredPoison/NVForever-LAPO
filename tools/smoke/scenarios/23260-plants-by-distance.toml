@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §3 [design]: shrubs, bushes and trees nea
 areas = ["renderer", "weather"]
 paths = ["engine/nvforever/src/tree.rs", "engine/nvforever/src/tree.wesl", "engine/nvforever/src/tree_lod.rs", "engine/nvforever/src/plant_lod.rs", "engine/nvforever/src/plant_wind.wesl", "engine/nvf-assets/src/model/plant.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "16:plants_by_distance.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--graphics-only", "advanced-weather"]
 run_seconds = 24
 expect = [
   { re = 'trees by distance: \d+ trees, \d+ of \d+ triangles', label = "the desert shrubs take their levels" },

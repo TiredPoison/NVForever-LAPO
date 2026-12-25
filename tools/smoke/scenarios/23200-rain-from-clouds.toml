@@ -5,7 +5,7 @@ note = "the weather, model and aid are weather-sound-precip's: no weather in the
 areas = ["sky", "weather", "renderer"]
 paths = ["engine/nvforever/src/rain_haze.rs", "engine/nvforever/src/rain_haze.wesl", "engine/nvforever/src/rain_cover.rs", "engine/nvforever/src/weather_fx.rs", "engine/nvforever/src/particles.rs", "engine/nvforever/src/wind_field.rs", "engine/nvforever/src/rain_streaks.rs", "engine/nvforever/src/rain_streaks.wesl", "engine/nvforever/src/rain_cover.wesl", "engine/nvforever/src/rain_cover_gpu.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_WEATHER_FX = 'precip=nvdlc02\sky\nvdlc02rain.nif', NVF_PLAY_TEST_WIND = "0.5", NVF_PLAY_TEST_SHOTS = "15:rain_from_clouds.png" }
-args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "NVDLC02ZVRainWeather", "--no-voice", "--no-messages"]
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--weather", "NVDLC02ZVRainWeather", "--no-voice", "--no-messages", "--graphics-only", "advanced-weather"]
 run_seconds = 25
 expect = [
   { re = 'distant rain: intensity 1\.00, fall speed 900', label = "the rain falls in full in the distance" },

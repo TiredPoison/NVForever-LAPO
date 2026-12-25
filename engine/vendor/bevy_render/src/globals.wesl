@@ -24,12 +24,19 @@ struct Globals {
     // arms' film.
     nvf_gear: vec4<f32>,
     nvf_gear_clock: vec4<f32>,
+    // The Pip-Boy's screen glass: x its drops, y its runs (0 with the row off).
+    nvf_gear_screen: vec4<f32>,
     // NVForever: the actors' wetness (globals.rs NvfActorWet; nvforever actor_wet.rs): x the
     // largest film or drops of any slot (plus 2 with the living drops on), y, z, w the props'
     // film, drops and clock; then slot k's film and drops in vector k / 2, xy for an
     // even k, zw for an odd one (globals.rs NVF_ACTOR_PAIRS vectors).
     nvf_actor_info: vec4<f32>,
     nvf_actor: array<vec4<f32>, 16>,
+    // NVForever: the local wind (globals.rs NvfLocalWind; nvforever local_wind.rs): x how many
+    // sources are alive, y the largest strength; then source k in vectors 2k (xyz its place, w
+    // its reach) and 2k + 1 (xyz its push, w its kind and strength packed).
+    nvf_local_wind_info: vec4<f32>,
+    nvf_local_wind: array<vec4<f32>, 16>,
     @if(NVF_SURFACE_WEATHER) weather_params: vec4<f32>,
     @if(NVF_SURFACE_WEATHER) weather_grid: vec4<f32>,
     @if(NVF_SURFACE_WEATHER) weather_cells: array<vec4<u32>, 256>,

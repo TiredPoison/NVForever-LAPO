@@ -4,7 +4,7 @@ source = "docs/design/weather-wind.md §2 [design]: grass, trees and clouds are 
 areas = ["renderer", "grass", "weather"]
 paths = ["engine/nvforever/src/wind_field.rs", "engine/nvforever/src/wind_field.wesl", "engine/nvforever/src/tree.rs", "engine/nvforever/src/tree.wesl", "engine/nvforever/src/grass.rs", "engine/nvforever/src/grass.wesl", "engine/nvforever/src/cloud_shadows.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "12:wind_usual.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "NVWastelandClear"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12", "--weather", "NVWastelandClear", "--graphics-only", "advanced-weather"]
 run_seconds = 20
 expect = [
   { re = 'clouds: layer 0: a flat dome, drifts along the wind', count = 1, label = "the overhead clouds go the way the wind blows" },
