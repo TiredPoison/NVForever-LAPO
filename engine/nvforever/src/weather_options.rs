@@ -36,6 +36,7 @@ pub enum Choice {
 }
 
 impl Choice {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Choice; 6] = [Choice::ActorStreams, Choice::PipboyDroplets, Choice::CloudLightning, Choice::LocalWind, Choice::GroundEffects, Choice::FogScatter];
 
     /// The row's key (the INI's and the test aid's).

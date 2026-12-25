@@ -357,8 +357,7 @@ impl ProbeField {
     /// ones that came in, not known; every other probe stays as it is.
     pub fn follow(&mut self, eye: Vec2) {
         let mut moved = false;
-        for ring in 0..RINGS {
-            let s = SPACING[ring];
+        for (ring, s) in SPACING.into_iter().enumerate() {
             let held = self.centres[ring];
             let (Some(cx), Some(cy)) = (centre_for(eye.x, s, held.map(|c| c.0)), centre_for(eye.y, s, held.map(|c| c.1))) else { continue };
             if held == Some((cx, cy)) {
@@ -486,8 +485,8 @@ impl ProbeField {
     /// has all four, [`Self::nearest`]'s reading.
     pub fn sample(&self, world_xz: Vec2) -> Option<Reading> {
         let g = Vec2::new(world_xz.x, -world_xz.y);
-        for ring in 0..RINGS {
-            let u = g / SPACING[ring] - 0.5;
+        for (ring, spacing) in SPACING.iter().enumerate() {
+            let u = g / *spacing - 0.5;
             let at = cell_at(u, 1.0)?;
             let f = u - Vec2::new(at.0 as f32, at.1 as f32);
             let corner = |dx: i32, dy: i32| self.held(ring, (at.0 + dx, at.1 + dy)).map(|p| p.read);
@@ -627,13 +626,13 @@ fn read_place(src: &mut Sources<'_>, ring: usize, at: Vec2) -> Option<Reading> {
             let kind = match src.land.as_mut() {
                 Some((sounds, data)) => {
                     let (cx, cy) = fnv_world::cell_of(at.x, at.y);
-                    if !crate::anim_sounds::land_cached(&**sounds, src.world, cx, cy) {
+                    if !crate::anim_sounds::land_cached(sounds, src.world, cx, cy) {
                         if src.loads == 0 {
                             return None;
                         }
                         src.loads -= 1;
                     }
-                    GroundKind::of_landscape(crate::anim_sounds::terrain_material(&mut **sounds, *data, src.world, cx, cy, [at.x, at.y, z]))
+                    GroundKind::of_landscape(crate::anim_sounds::terrain_material(sounds, data, src.world, cx, cy, [at.x, at.y, z]))
                 }
                 None => GroundKind::Dirt,
             };
@@ -654,7 +653,7 @@ fn read_place(src: &mut Sources<'_>, ring: usize, at: Vec2) -> Option<Reading> {
             water = water.or(Some(w));
         }
     }
-    margin = margin.max(flooded.min(1.0));
+    margin = margin.max(f32::min(flooded, 1.0));
 
     let world = Vec3::new(at.x, ground, -at.y);
     let (open, open_known) = match src.cover {
@@ -770,8 +769,7 @@ mod tests {
         f.follow(eye);
         assert_eq!(f.counts(), (PROBES, 0));
         assert_eq!(ids(&f).len(), PROBES, "every slot its own probe");
-        for ring in 0..RINGS {
-            let s = SPACING[ring];
+        for (ring, s) in SPACING.into_iter().enumerate() {
             let places: Vec<Vec2> = (0..PROBES).filter_map(|i| f.get(i)).filter(|p| p.ring() == ring).map(Probe::game_xy).collect();
             assert_eq!(places.len(), RING_PROBES);
             for p in &places {
@@ -888,7 +886,7 @@ mod tests {
             });
             assert!(n <= BURST + FRAME_MOST);
         }
-        assert!(tries >= PROBES && tries <= PROBES + 12 * FRAME_MOST, "{tries}");
+        assert!((PROBES..=PROBES + 12 * FRAME_MOST).contains(&tries), "{tries}");
         assert_eq!(f.counts(), (PROBES, 0));
         assert_eq!(f.nearest(Vec2::ZERO), None);
         assert_eq!(f.sample(Vec2::ZERO), None);

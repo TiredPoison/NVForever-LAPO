@@ -536,7 +536,7 @@ pub fn parse_aid(value: Option<&str>) -> Aid {
         Some("log") => Aid::Log,
         Some(v) => match v.parse::<f32>() {
             Ok(g) if g.is_finite() && g > 0.0 => Aid::Gain(g.min(INTENSITY_MOST)),
-            Ok(g) if g == 0.0 => Aid::Off,
+            Ok(0.0) => Aid::Off,
             _ => Aid::None,
         },
         None => Aid::None,

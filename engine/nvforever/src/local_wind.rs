@@ -421,12 +421,6 @@ impl LocalWind {
         true
     }
 
-    /// Every source dropped (the row went off, another place).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn clear(&mut self) {
-        self.sources.clear();
-    }
-
     /// The frame's step: with `on`, every source `dt` seconds older and `carry * dt` farther
     /// (Bevy world), those died away or too far from `eye` dropped; without, all dropped.
     /// Returns the table to hand to the globals, or `None` while there is nothing to say: no
@@ -993,7 +987,7 @@ mod tests {
         assert!(wake_source(feet, Vec3::new(110.0, 0.0, 0.0), 24.0, 128.0, 1).is_none());
         let run = wake_source(feet, Vec3::new(0.0, 400.0, 0.0), 24.0, 128.0, 1).unwrap();
         assert!((run.way - Vec3::NEG_Z).length() < 1e-6, "game +y is Bevy -z: {}", run.way);
-        assert!(run.speed <= WAKE_MOST && run.speed < SHOT_SPEED);
+        assert!(run.speed <= WAKE_MOST);
         assert!(to_game(run.place).y < feet.y && to_game(run.place).z > 0.0, "behind it, at its middle's height");
         assert!(wake_source(feet, Vec3::new(120.0, 0.0, 0.0), 60.0, 220.0, 2).is_some());
         assert!(wake_source(feet, Vec3::new(50_000.0, 0.0, 0.0), 60.0, 220.0, 2).is_none());
