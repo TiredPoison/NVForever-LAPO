@@ -1665,8 +1665,11 @@ impl MaterialExtension for NifSurface {
         // the ambient highlight and the environment map's weight take their physical forms.
         let physical_def: &[&str] = if crate::authored::physical_pbr() { &["NVF_PHYSICAL_PBR"] } else { &[] };
         // Legacy "PBR" support (authored.rs `legacy_pbr`, on only with Physical lighting): the
-        // game's own materials' highlight shaded by their specular mask and glossiness.
-        let legacy_def: &[&str] = if crate::authored::legacy_pbr() { &[crate::authored::LEGACY_PBR_DEF] } else { &[] };
+        // game's own materials' highlight shaded by their specular mask and glossiness. Never
+        // skin, eyes or hair, whether or not Subsurface scattering gives them a definition of
+        // their own below: with that row off they compiled the legacy highlight too, and their
+        // reflectance cap rose with it (#8785's review).
+        let legacy_def: &[&str] = if legacy_shape(crate::authored::legacy_pbr(), key.bind_group_data.skin, key.bind_group_data.eye, key.bind_group_data.hair) { &[crate::authored::LEGACY_PBR_DEF] } else { &[] };
         // Subsurface scattering (part 6 of #3828's split, graphics-enhanced.md §3.26): an eye
         // before skin (an eye may carry a FaceGen offset, which keys it as skin); hair's strand
         // shading only under Physical lighting too.
@@ -2315,10 +2318,26 @@ fn see_through_casts_no_shadow(
     }
 }
 
+/// Whether a shape compiles the legacy highlight (`NVF_LEGACY_PBR`): the row on, and the shape
+/// none of skin, an eye or hair, which keep their own shading whatever Subsurface scattering
+/// says [design].
+fn legacy_shape(row: bool, skin: bool, eye: bool, hair: bool) -> bool {
+    row && !skin && !eye && !hair
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// #8785's review: with Subsurface scattering off, skin, eyes and hair have no definition of
+    /// their own, and still never take the legacy highlight.
+    #[test]
+    fn the_legacy_highlight_is_never_for_skin_eyes_or_hair() {
+        assert!(legacy_shape(true, false, false, false));
+        for (skin, eye, hair) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            assert!(!legacy_shape(true, skin, eye, hair), "skin {skin}, eye {eye}, hair {hair}");
+        }
+        assert!(!legacy_shape(false, false, false, false), "the row off");
+    }
     /// The actors' wetness reaches every lit main pass that can be an actor's, and never a
     /// first-person shape (the gear's), a prepass, the landscape, plants, glass that refracts, the
     /// Pip-Boy's screen or an eye; off is off.
