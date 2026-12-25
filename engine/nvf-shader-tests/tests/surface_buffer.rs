@@ -360,8 +360,8 @@ fn the_nif_general_writer_comes_before_the_reflection_writer() {
     let reflection = nif.find("        // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the\n").unwrap();
     assert!(lit < general && general < reflection, "the lighting call, the general writer, the reflection writer");
     assert!(nif[general..reflection].starts_with(general_block(&nif)), "nothing between the two writers but the comment");
-    assert!(nif.contains("pbr_input.V, pbr_input.specular_occlusion), out.nvf_surface_1.a);\n"), "the intermediate keeps the kind");
-    assert!(nif.contains("nvf_surface_fog_share(nvf_fog_white, nvf_fog_black), nvf_surface_bounce(out.nvf_surface_1));\n"), "the encode reads it back");
+    assert!(nif.contains("pbr_input.V, pbr_input.specular_occlusion), nvf_surface_pack(nvf_surface_bounce(out.nvf_surface_1), pbr_input.material.metallic));\n"), "the intermediate keeps the kind and takes the metallic lit with");
+    assert!(nif.contains("nvf_surface_fog_share(nvf_fog_white, nvf_fog_black), nvf_surface_bounce(out.nvf_surface_1), nvf_surface_metallic(out.nvf_surface_1));\n"), "the encode reads both back");
     assert!(general_block(&nif).contains("@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH) {\n"), "never the prepass or a first-person shape");
     let mut compiler = Compiler::with_reflection_gate();
     let both = compiler.compile(NIF, &["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", DEF]);

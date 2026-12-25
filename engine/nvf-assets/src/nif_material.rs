@@ -3848,7 +3848,7 @@ mod tests {
             assert_eq!(shader.matches(site).count(), 1, "{site}");
         }
         let code_uses: usize = shader.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| l.matches("camera_p").count()).sum();
-        assert_eq!(code_uses, 2 + 9 + 2, "camera_p: its two statements and the sites' uses (the iris shift's and the footprint's two each), no other");
+        assert_eq!(code_uses, 2 + 9 + 2 + 4, "camera_p: its two statements, the sites' uses (the iris shift's and the footprint's two each) and the wet gear's two frames (NVF_GEAR_WET: the gear in hand and the Pip-Boy's glass, two each), no other");
         // The soft fade's facings: the surface behind at the prepass depth, the shape's own at
         // its frag coord, both camera-relative outside a ray-traced shader; inside one, the
         // absolute facings as on main.
