@@ -115,7 +115,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -254,6 +254,28 @@ fn a_mine_the_player_disarms_gives_its_xp() {
     let v = g.activate(FormId::PLAYER_REF, FormId(MINE_REF), ActMode::Hand).unwrap();
     assert!(v.to_string().contains("disarmed"), "{v}");
     assert_eq!(g.player.xp, 5.0);
+}
+
+/// #9239: a mine the player put down gives no disarm XP, Mines Disarmed or challenge
+/// progress when the player disarms it (no farming) [hypothesis]; one an NPC or the plugin
+/// put down gives them as before. The placer is the reference's `extra.owner`, which the
+/// save keeps.
+#[test]
+fn a_mine_the_player_put_down_gives_nothing_when_disarmed() {
+    let f = fixture();
+    for (placer, xp, stat) in [(Some(FormId::PLAYER_REF), 0.0, 0.0), (Some(FormId(0x777)), 5.0, 1.0), (None, 5.0, 1.0)] {
+        let mut g = game(&f);
+        g.world.get(FormId(MINE_REF)).unwrap().extra.owner = placer;
+        if placer.is_some() {
+            let snap = g.snapshot();
+            assert_eq!(snap.sim.refs.get(&FormId(MINE_REF)).and_then(|r| r.extra.owner), placer, "the save keeps the placer");
+        }
+        let v = g.activate(FormId::PLAYER_REF, FormId(MINE_REF), ActMode::Hand).unwrap();
+        assert!(v.to_string().contains("disarmed"), "{v}");
+        assert!(!g.present(FormId(MINE_REF)), "disarmed either way");
+        assert_eq!(g.player.xp, xp, "placer {placer:?}");
+        assert_eq!(g.misc_stat(fnv_game::misc_stats::MINES_DISARMED), stat, "placer {placer:?}");
+    }
 }
 
 #[test]

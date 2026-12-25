@@ -156,9 +156,9 @@ impl Fixture {
             assert!(camera.tracks.iter().any(|(name, _)| name == "Camera1st"));
             assert!(ctx.clip("meshes/OwnedThird.kf").is_some());
             Body {
-                worn: Vec::new(), biped_models: Default::default(), look: None, change: Default::default(), female: false, scale: 1.0,
-                third: build_rig(&mut commands, parent, &world, &mut ctx, &a, View::Third, None).unwrap(),
-                first: Some(build_rig(&mut commands, parent, &world, &mut ctx, &a, View::First, None).unwrap()),
+                worn: Vec::new(), biped_models: Default::default(), look: None, change: Default::default(), first_person_body: false, female: false, scale: 1.0,
+                third: build_rig(&mut commands, parent, &world, &mut ctx, &a, View::Third, None, false).unwrap(),
+                first: Some(build_rig(&mut commands, parent, &world, &mut ctx, &a, View::First, None, false).unwrap()),
                 first_addons: Vec::new(),
             }
         }).unwrap();
@@ -404,6 +404,30 @@ fn arms_and_eye(f: &Fixture) -> (Transform, Vec3) {
     let rig = w.resource::<PlayerBody>().body.as_ref().unwrap().first.as_ref().unwrap();
     let player = w.resource::<Player>();
     (rig.animator.locals[rig.translate.expect("the fixture's arms rig has Bip01 Translate")], Vec3::from(player.body_eye.unwrap()) - Vec3::from(player.feet))
+}
+
+#[test]
+fn weapon_inertia_goes_by_its_own_switch_not_the_global_toggle() {
+    // The Global Toggle off (#9744): turning to and fro, the arms lag with Weapon Inertia on
+    // and are the clips' (here the bind pose) with it off; Camera Motion, on, stays still.
+    let (mut on, mut off) = (Fixture::new(), Fixture::new());
+    for (f, sway) in [(&mut on, true), (&mut off, false)] {
+        advanced_movement(f, true);
+        f.app.world_mut().resource_mut::<nvf_play::inertia::MovementInertia>().advanced = false;
+        f.app.world_mut().resource_mut::<PlayerBody>().weapon_sway = sway;
+    }
+    let mut moved = 0.0f32;
+    for k in 0..300 {
+        for f in [&mut on, &mut off] {
+            f.app.world_mut().resource_mut::<Player>().heading = 1.5 * (k as f32 * 0.05).sin();
+            f.frame(1.0 / 60.0);
+        }
+        let ((arms_on, eye_on), (arms_off, eye_off)) = (arms_and_eye(&on), arms_and_eye(&off));
+        assert_eq!(arms_off, Transform::from_xyz(0.0, 0.0, 60.0), "Weapon Inertia off, frame {k}");
+        assert_eq!(eye_on, eye_off, "the view is the clips' with the Global Toggle off, frame {k}");
+        moved = moved.max(arms_on.translation.distance(arms_off.translation));
+    }
+    assert!(moved > 0.1, "Weapon Inertia moved the arms with the Global Toggle off: {moved}");
 }
 
 #[test]

@@ -190,6 +190,36 @@ impl TextureCache {
     }
 }
 
+/// Decode a bounded DDS texture payload into tightly packed RGBA8 pixels for
+/// Code Mods 0.4 `vfx-render-v04` / `codemod_gltf`.
+pub fn decode_dds_rgba8(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let dds = Dds::parse(bytes).map_err(|e| format!("DDS parse failed: {e}"))?;
+    let (w, h) = (dds.header.width, dds.header.height);
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(format!(
+            "DDS texture {w}x{h} exceeds {max_dim}x{max_dim} budget"
+        ));
+    }
+    let top = *dds
+        .levels
+        .first()
+        .and_then(|face| face.first())
+        .ok_or_else(|| "DDS texture has no mip level 0".to_owned())?;
+    let rgba = to_rgba8(dds.format, top)
+        .ok_or_else(|| format!("DDS format {:?} cannot be decoded to RGBA8", dds.format))?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "DDS RGBA8 size overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "DDS RGBA8 byte length {} != expected {expected}",
+            rgba.len()
+        ));
+    }
+    Ok((w, h, rgba))
+}
+
 /// Seconds a texture read ahead waits to be loaded before it is dropped.
 const AHEAD_KEEP_SECS: f64 = 30.0;
 
@@ -526,10 +556,27 @@ impl WorkerTextures {
 }
 
 /// The archive path a NIF texture path loads from: normalised, the PC's own form of it if
-/// any ([`pc_texture`]).
+/// any ([`pc_texture`]), and the `1stperson` twin when the named file is in no archive or
+/// loose folder and the twin is ([`missing_texture_twin`]).
 pub fn resolved_path(raw_path: &str, exists: impl Fn(&str) -> bool) -> String {
     let path = fnv_vfs::texture_path(raw_path);
-    pc_texture(&path, exists).unwrap_or(path)
+    let path = pc_texture(&path, &exists).unwrap_or(path);
+    missing_texture_twin(&path, &exists).unwrap_or(path)
+}
+
+/// The `1stperson` twin ([`first_person_texture`]) of a texture a model names, when the named
+/// file itself exists nowhere and the twin does; `None` when the named file exists (it is
+/// used) or neither does (the name stays, and fails to load as before). [observed (#9133):
+/// `OldWorldBlues - Main.bsa` holds only `1stpersonnvdlc03handteleporter.dds` and its
+/// maps, while the Transportalponder's world model names `nvdlc03handteleporter.dds`;
+/// hypothesis: the original draws the third-person and world model with the twin;
+/// docs/spec-notes/first-person-textures.md §5]
+pub fn missing_texture_twin(path: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let path = fnv_vfs::texture_path(path);
+    if exists(&path) {
+        return None;
+    }
+    first_person_texture(&path, exists)
 }
 
 fn resolved_texture_key(raw_path: &str, exists: impl Fn(&str) -> bool) -> String {
@@ -579,6 +626,28 @@ static STREAMING: AtomicBool = AtomicBool::new(false);
 /// Turn texture streaming's start rule on or off for textures loaded from now on.
 pub fn set_streaming(on: bool) {
     STREAMING.store(on, Ordering::Relaxed);
+}
+
+/// Serialize changes to the process-wide setting and restore it before unlocking.
+#[cfg(test)]
+pub(crate) fn streaming_for_test(on: bool) -> impl Drop {
+    use std::sync::{MutexGuard, PoisonError};
+
+    static STREAMING_LOCK: Mutex<()> = Mutex::new(());
+    struct Restore {
+        prev: bool,
+        _lock: MutexGuard<'static, ()>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_streaming(self.prev);
+        }
+    }
+
+    let lock = STREAMING_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let restore = Restore { prev: streaming(), _lock: lock };
+    set_streaming(on);
+    restore
 }
 
 /// Whether texture streaming's start rule is on ([`set_streaming`]).
@@ -3002,7 +3071,13 @@ mod tests {
         // A border of 230 on three blocks of 255 is the edge of what is solid.
         assert_eq!(solidity(&[dxt5_block(255), dxt5_block(255), dxt5_block(255), dxt5_block(230)].concat(), 16), Some(SolidTexels::Mostly));
         assert_eq!(super::alpha_solidity(&dds(b"DXT1", 4, 4, &dxt1)), Some(SolidTexels::Mostly));
-        assert_eq!((SolidTexels::None.cut(), SolidTexels::Some.cut(), SolidTexels::Mostly.cut()), (None, Some(0.98), Some(0.85)));
+        assert_eq!((SolidTexels::None.cut(), SolidTexels::Some.cut(), SolidTexels::Mostly.cut()), (None, Some(0.98), Some(0.88)));
+        // #9783: a lamp post with a glass globe in one texture, 87 % solid and 13 % at 217: the
+        // cut is the solid part's, and the glass is under it, so the bulb behind it stays in
+        // view. The water tank's border texels (226 and up, #3032) stay over it.
+        let lamp = [vec![dxt5_block(255); 87], vec![dxt5_block(217); 13]].concat().concat();
+        let cut = solidity(&lamp, 400).and_then(SolidTexels::cut).expect("the post has its core");
+        assert!(217.0 / 255.0 < cut && cut <= 226.0 / 255.0, "{cut}");
         // A 1 texel wide pane of 230 in a block padded with 255: the first column of each row.
         let mut pane = dxt5_block(255);
         pane[..8].copy_from_slice(&{
@@ -3032,6 +3107,27 @@ mod tests {
         assert_eq!(first_person_texture(r"textures\weapons\2handrifle\LaserRifle02.dds", exists), None);
         // Already a first-person texture: kept.
         assert_eq!(first_person_texture(r"textures\weapons\2handrifle\1stPersonLaserRifle01.dds", |_| true), None);
+    }
+
+    #[test]
+    fn a_missing_texture_falls_back_to_its_first_person_twin() {
+        use super::{missing_texture_twin, resolved_path};
+        let plain = r"textures\nvdlc03\weapons\1handpistol\nvdlc03handteleporter.dds";
+        let twin = r"textures\nvdlc03\weapons\1handpistol\1stpersonnvdlc03handteleporter.dds";
+        let named = r"NVDLC03\Weapons\1handpistol\NVDLC03HandTeleporter.dds";
+        // Plain present (twin too): the plain file is used.
+        let both = |p: &str| p == plain || p == twin;
+        assert_eq!(missing_texture_twin(named, both), None);
+        assert_eq!(resolved_path(named, both), plain);
+        // Plain missing, twin present: the twin.
+        let twin_only = |p: &str| p == twin;
+        assert_eq!(missing_texture_twin(named, twin_only).as_deref(), Some(twin));
+        assert_eq!(resolved_path(named, twin_only), twin);
+        // Both missing: the name is unchanged.
+        assert_eq!(missing_texture_twin(named, |_| false), None);
+        assert_eq!(resolved_path(named, |_| false), plain);
+        // A missing first-person name has no twin of its own.
+        assert_eq!(resolved_path(twin, |_| false), twin);
     }
     // Authored BC blocks, not game data: colour index zero selects the first RGB565
     // endpoint. DXT3 uses explicit 8/15 alpha, DXT5 endpoint96, DXT1 opaque colour.

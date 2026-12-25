@@ -961,7 +961,9 @@ pub struct CloudArchetypeUniform {
     pub lab20: Vec4,
     /// LAB: x the high layer's form centre for the day ([`high_day_terms`]: 0 cirrocumulus cells
     /// .. 0.5 mixed cells dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer
-    /// off); y `underlight` by the storm weight ([`EdgeLab::uniform_under_light`]); zw unused (0).
+    /// off); y `underlight` by the storm weight ([`EdgeLab::uniform_under_light`]); z the high
+    /// layer's second drift phase's fade and w its side ([`high_drift`]; both 0 away from a wrap
+    /// and with the layer off).
     pub lab21: Vec4,
 }
 
@@ -1986,31 +1988,58 @@ pub fn upper_layer_presence(weathers: &[Option<crate::cloud_shadows::WeatherCove
         sum += w * (s / (1.0 - m + s).max(0.05)).clamp(0.0, 1.0);
         total += w;
     }
-    (total > 1e-6).then(|| sum / total)
+    (total > 1e-6).then_some(sum / total)
 }
 
 /// The high layer's own drift, world units per second of the cloud clock [design: slow, and across
 /// the low clouds' fixed drift (180, 110), so the two layers are seen to move apart].
 const HIGH_DRIFT_PER_SEC: [f64; 2] = [-70.0, 45.0];
 
-/// LAB `high`: the high layer's drift at cloud clock `cloud_secs`, in world units: from half of
-/// [`HIGH_DRIFT_WRAP`] on each axis, wrapped at it. The high layer reads its noise along turned axes
-/// (the upper wind's and a few degrees either side), so no length is a whole number of every
-/// period it reads and a wrap moves its pattern: a known limit [design]. Starting at half the wrap
-/// keeps the first one away from the clock's start (the x rate is negative, so a drift from 0
-/// wrapped at once): at 70 and 45 units a second the first wrap comes after about 60,000 and
-/// 93,000 seconds of the cloud clock (some 17 and 26 hours of play at real time, less after many
-/// long waits, each game hour 120 seconds). 2^23 holds the shader's sums to a unit.
-pub fn high_drift(cloud_secs: f64) -> Vec2 {
-    let half = HIGH_DRIFT_WRAP * 0.5;
-    Vec2::new(
-        (half + cloud_secs * HIGH_DRIFT_PER_SEC[0]).rem_euclid(HIGH_DRIFT_WRAP) as f32,
-        (half + cloud_secs * HIGH_DRIFT_PER_SEC[1]).rem_euclid(HIGH_DRIFT_WRAP) as f32,
-    )
+/// LAB `high`: the high layer's drift at cloud clock `cloud_secs`, in world units, and the
+/// cross-fade that hides its wraps (#8209): `(drift, fade, side)`. The drift runs at
+/// [`HIGH_DRIFT_PER_SEC`] through a cycle of [`HIGH_DRIFT_CYCLE`] seconds, centred on half of
+/// [`HIGH_DRIFT_WRAP`] (the cycle's middle at the clock's start, where the drift is half the wrap on
+/// each axis, as before), and then starts the cycle again. The layer reads its noise along turned
+/// axes (the upper wind's and a few degrees either side) at a scale `highscale` sets, so no length
+/// is a whole number of every period it reads and a jump of the drift moves its pattern [design].
+/// So the shader draws a second phase too, the same drift half a cycle on, at
+/// `drift + side * ARCH_HIGH_PHASE_STEP` (cloud_archetype_march.wesl: half a cycle of the drift,
+/// `HIGH_DRIFT_PER_SEC * HIGH_DRIFT_CYCLE / 2`; `side` +1 or -1, 0 with `fade` 0), and mixes it in by
+/// `fade`: 0 away from a wrap, rising to 1 at the wrap over [`HIGH_DRIFT_FADE`] seconds of the clock
+/// either side of it. At the wrap only the second phase shows, and it does not wrap there (its own
+/// wraps come half a cycle away, where `fade` is 0), so the layer moves on without a jump. Both
+/// phases keep within 0..2^23 on each axis, which holds the shader's sums to a unit.
+pub fn high_drift(cloud_secs: f64) -> (Vec2, f32, f32) {
+    let u = (cloud_secs + HIGH_DRIFT_CYCLE * 0.5).rem_euclid(HIGH_DRIFT_CYCLE);
+    let at = |u: f64, axis: usize| {
+        (HIGH_DRIFT_WRAP * 0.5 + (u - HIGH_DRIFT_CYCLE * 0.5) * HIGH_DRIFT_PER_SEC[axis]) as f32
+    };
+    let drift = Vec2::new(at(u, 0), at(u, 1));
+    let to_wrap = u.min(HIGH_DRIFT_CYCLE - u);
+    if to_wrap >= HIGH_DRIFT_FADE {
+        return (drift, 0.0, 0.0);
+    }
+    let k = 1.0 - to_wrap / HIGH_DRIFT_FADE;
+    let fade = (k * k * (3.0 - 2.0 * k)) as f32;
+    // In the cycle's first half (just after a wrap) the second phase is a step on, in its second
+    // half (just before one) a step back: either way half a cycle from this one.
+    let side = if u < HIGH_DRIFT_CYCLE * 0.5 { 1.0 } else { -1.0 };
+    (drift, fade, side)
 }
 
-/// Where [`high_drift`] wraps: 2^23 world units.
+/// The span the high layer's drift is held within on each axis: 2^23 world units.
 pub const HIGH_DRIFT_WRAP: f64 = 8_388_608.0;
+
+/// The high layer's drift cycle in seconds of the cloud clock: 16 hours at real time (480 game
+/// hours of waiting at 120 seconds each) [design: as long as 70 units a second keeps within
+/// [`HIGH_DRIFT_WRAP`] about its middle, 2^23 / 140 = 59,918 s, rounded down].
+pub const HIGH_DRIFT_CYCLE: f64 = 57_600.0;
+
+/// The cross-fade's half width around a wrap, seconds of the cloud clock [design: 5 minutes at real
+/// time each side; the layer moves some 21,000 units in that time, a seventh of its patches'
+/// 150,000-unit scale, so the two phases are seen to blend rather than to cut]. The march reads
+/// the layer twice only within it, 600 s of each 57,600.
+pub const HIGH_DRIFT_FADE: f64 = 300.0;
 
 /// LAB `high` with `dayvar`: the day's terms for the high layer from the day's deal (`lab15`,
 /// [`day_deal_terms`]), turning to the next day's between 21:00 and midnight as the low clouds'
@@ -2053,19 +2082,20 @@ pub fn high_day_terms(l15: Vec4) -> [f32; 2] {
 /// as the layer comes in and comes back as it goes, with no step when the layer's amount reaches 0.
 /// All 0 with `high` 0 or the layer's amount 0 (the shaders then read nothing for it, and the veil
 /// is as shipped).
-pub fn high_layer_terms(e: &EdgeLab, upper: f32, amount: f32, l15: Vec4, cloud_secs: f64) -> (Vec3, Vec4) {
+pub fn high_layer_terms(e: &EdgeLab, upper: f32, amount: f32, l15: Vec4, cloud_secs: f64) -> (Vec3, Vec4, Vec2) {
     let high = e.high.clamp(0.0, 1.0);
     let base = upper.clamp(0.0, 1.0).max(amount.clamp(0.0, 1.0));
     let own = (base * high_day_terms(l15)[0]).clamp(0.0, 1.0);
     let a = (high * own).clamp(0.0, 1.0);
     if a <= 0.0 {
-        return (Vec3::ZERO, Vec4::ZERO);
+        return (Vec3::ZERO, Vec4::ZERO, Vec2::ZERO);
     }
-    let d = high_drift(cloud_secs);
+    let (d, fade, side) = high_drift(cloud_secs);
     let veil_fade = high * (own / HIGH_VEIL_RAMP).min(1.0);
     (
         Vec3::new(a, e.highscale.clamp(0.25, 4.0), e.highwisp.clamp(0.0, 1.0)),
         Vec4::new(d.x, d.y, veil_fade, 0.0),
+        Vec2::new(fade, side),
     )
 }
 
@@ -3948,6 +3978,55 @@ fn fine_terms_logging(sky: &crate::sky::SkyState) -> bool {
     sky.look.stretched && sky.look.prev.is_some()
 }
 
+/// Phase- and MoonlightNVSE-modulated lunar illumination weight of the archetype clouds (full
+/// moon 1.0, new moon 0.18; 0.12 without a moon).
+fn archetype_moon_weight(sky: &crate::sky::SkyState) -> f32 {
+    if sky.climate.has_moon() {
+        let lit = crate::night_sky::lit_share(sky.moon_phase());
+        ((0.18 + 0.82 * lit) * sky.moon_brightness_multiplier()).clamp(0.0, 2.0)
+    } else {
+        0.12
+    }
+}
+
+/// Atmospheric Rayleigh scatter of moonlight at night (matching the night sky dome so shadowed
+/// cloud cores stay velvety midnight slate-blue instead of crushing to pitch black).
+fn archetype_lunar_sky(sun_dir: Vec3, daylight_sun: [f32; 3], moon_phase_w: f32) -> Vec3 {
+    let night_moon_w = smoothstep(-0.085, -0.14, sun_dir.y);
+    Vec3::from_array(daylight_sun) * (0.15 * moon_phase_w * night_moon_w)
+}
+
+/// The archetype clouds' horizon sky colour (`CloudArchetypeUniform::sky_horizon` rgb, before
+/// a visual preset's grade, which the march applies): the physical dome across the sun, at a low
+/// sun leaning toward the dome toward the sun, plus the moonlit sky's share at night. The cloud
+/// uniform's writer and the physical air's description (physical_aerial/medium.rs `CloudAir`,
+/// the far clouds' haze) take it from here, so the two are the same value [design, #6469].
+pub(crate) fn archetype_sky_horizon(sky: &crate::sky::SkyState) -> Vec3 {
+    let sun_dir = sky.sun_dir().normalize_or(Vec3::Y);
+    archetype_sky_horizon_from(sky, sun_dir, &sky.physical_cloud_light(), sky.sky_scale(), archetype_moon_weight(sky))
+}
+
+/// [`archetype_sky_horizon`] from the terms the cloud uniform's writer has already read.
+fn archetype_sky_horizon_from(
+    sky: &crate::sky::SkyState,
+    sun_dir: Vec3,
+    daylight: &crate::sky::CloudDaylight,
+    sky_scale: f32,
+    moon_phase_w: f32,
+) -> Vec3 {
+    let across_horizon = Vec3::from_array(daylight.horizon) * sky_scale;
+    // At low sun / twilight, sample the engine's own physical sky toward the setting sun so
+    // cloud undersides naturally pick up the crimson/coral/magenta sunset horizon glow.
+    let low_glow = smoothstep(0.28, -0.01, sun_dir.y) * smoothstep(-0.10, -0.04, sun_dir.y);
+    let sun_horiz_dir = (Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or(Vec3::X) * 0.995 + Vec3::Y * 0.095).normalize();
+    let sunward_horizon = Vec3::from_array(sky.physical_dome(
+        sky.color(fnv_world::sky::ColorType::Horizon),
+        sun_horiz_dir,
+    )) * sky_scale;
+    let sky_horizon_raw = across_horizon.lerp(sunward_horizon, 0.70 * low_glow);
+    sky_horizon_raw + archetype_lunar_sky(sun_dir, daylight.sun, moon_phase_w) * 1.15
+}
+
 /// The sun's height (Bevy y of the unit direction toward it) at which the archetype clouds'
 /// light turns from the sun's side to the moon's (`update_cloud_archetype_uniform`) [design].
 pub(crate) const CLOUD_TURN_Y: f32 = -0.085;
@@ -4079,13 +4158,7 @@ fn update_cloud_archetype_uniform(
 
     let daylight = sky.physical_cloud_light();
     let sky_scale = sky.sky_scale();
-    // Phase- and MoonlightNVSE-modulated lunar illumination weight (full moon 1.0, new moon 0.18).
-    let moon_phase_w = if sky.climate.has_moon() {
-        let lit = crate::night_sky::lit_share(sky.moon_phase());
-        ((0.18 + 0.82 * lit) * sky.moon_brightness_multiplier()).clamp(0.0, 2.0)
-    } else {
-        0.12
-    };
+    let moon_phase_w = archetype_moon_weight(&sky);
     // The light turns from the sun's side to the moon's at sun y -0.085: it fades to nothing
     // there and back, so the turn is never seen as a jump [design].
     let turn_fade = cloud_turn_fade(sun_dir.y);
@@ -4109,25 +4182,13 @@ fn update_cloud_archetype_uniform(
         Vec3::from_array(daylight.sun) * (0.56 * moon_phase_w * cloud_lab().night) * turn_fade
     };
     let sky_upper_raw = Vec3::from_array(daylight.upper) * sky_scale;
-    let across_horizon = Vec3::from_array(daylight.horizon) * sky_scale;
-    // At low sun / twilight, sample the engine's own physical sky toward the setting sun so
-    // cloud undersides naturally pick up the crimson/coral/magenta sunset horizon glow.
-    let low_glow = smoothstep(0.28, -0.01, sun_dir.y) * smoothstep(-0.10, -0.04, sun_dir.y);
-    let sun_horiz_dir = (Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or(Vec3::X) * 0.995 + Vec3::Y * 0.095).normalize();
-    let sunward_horizon = Vec3::from_array(sky.physical_dome(
-        sky.color(fnv_world::sky::ColorType::Horizon),
-        sun_horiz_dir,
-    )) * sky_scale;
-    let sky_horizon_raw = across_horizon.lerp(sunward_horizon, 0.70 * low_glow);
-    // Atmospheric Rayleigh scatter of moonlight at night (matching the night sky dome so shadowed
-    // cloud cores stay velvety midnight slate-blue instead of crushing to pitch black).
-    let night_moon_w = smoothstep(-0.085, -0.14, sun_dir.y);
-    let lunar_sky = Vec3::from_array(daylight.sun) * (0.15 * moon_phase_w * night_moon_w);
+    let lunar_sky = archetype_lunar_sky(sun_dir, daylight.sun, moon_phase_w);
     // The clouds take the sun's and the sky's own colours at every hour (no fixed tints): the
     // weather and the sky model set them, a visual preset may change them.
     let sun_rgb = cloud_sun_rgb;
     let sky_upper = sky_upper_raw + lunar_sky * 0.85;
-    let sky_horizon = sky_horizon_raw + lunar_sky * 1.15;
+    // The physical air's description reads the same colour (physical_aerial/medium.rs `CloudAir`).
+    let sky_horizon = archetype_sky_horizon_from(&sky, sun_dir, &daylight, sky_scale, moon_phase_w);
     // Warm Mojave sand/red-rock desert ground bounce under clouds (never cold blue-grey!).
     let mojave_albedo = Vec3::new(0.36, 0.27, 0.19);
     let ground_bounce = mojave_albedo * (sun_rgb * sun_dir.y.max(0.08) * 0.95 + sky_horizon * 0.58);
@@ -4257,7 +4318,7 @@ fn update_cloud_archetype_uniform(
         .or_else(|| upper_layer_presence(&c.weathers, c.contributors(&sky)))
         .unwrap_or(0.0);
     let lab15 = day_deal_terms(day_t, day_edges.dayvar);
-    let (high_terms, high_l20) = high_layer_terms(&day_edges, upper, amount, lab15, cloud_secs);
+    let (high_terms, high_l20, high_phase) = high_layer_terms(&day_edges, upper, amount, lab15, cloud_secs);
     // The high layer and the cirrus veil fade out with the clouds over the amounts just above the
     // march's cut ([`drawn_share`], #5492): the march stops there, and the refined march that
     // takes over draws neither, so unfaded they went (or came) in one frame. 1 from 0.02 up.
@@ -4266,13 +4327,14 @@ fn update_cloud_archetype_uniform(
     // LAB deckfog in lab20.w (0 at the off value).
     let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
     // LAB high: the day's form (0 with the layer off); underlight in y by the storm weight
-    // ([`EdgeLab::uniform_under_light`], 0 with the key at 0).
+    // ([`EdgeLab::uniform_under_light`], 0 with the key at 0); zw the drift's second phase
+    // ([`high_drift`]: its fade and side, 0 away from a wrap and with the layer off).
     let high_form = if high_terms.x > 0.0 { high_day_terms(lab15)[1] } else { 0.0 };
     // lab9.w: with Advanced weather the flash is lit after the history (cloud_flash.rs), not in the
     // march; the lab's forced flash stays in the march, and so does every flash in the far
     // image's reference mode (no resolve there).
     let after_history = crate::cloud_flash::lit_after_history(lab_flash > 1e-4);
-    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(weights.w), 0.0, 0.0);
+    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(weights.w), high_phase.x, high_phase.y);
 
     out.active = true;
     out.archetype_array = Some(assets.archetype_array.clone());
@@ -4858,6 +4920,35 @@ mod tests {
         }
     }
 
+    /// #6469 slice 1a: the clouds' own air (the far clouds' haze, the sunbeams below the deck and
+    /// the mirror's far haze) is read from the air's description through `ArchAir`, which
+    /// medium_trace.wesl builds from the aerial uniform at both of the march's calls; none of
+    /// the beams' old literals is left in the march.
+    #[test]
+    fn the_clouds_air_comes_from_the_air_description() {
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
+        for gone in ["1.15e-6", "h_cam / 28000.0", "min(arch_hg(cos_t, 0.72), 9.0)", "arch_sky_horizon * (1.0 - out_trans)", "nvf_archetype_horizon_colour"] {
+            assert!(!march.contains(gone), "march: {gone} left");
+        }
+        for line in [
+            "struct ArchAir {\n    haze: vec4<f32>,\n    beam: vec4<f32>,\n    sun: vec4<f32>,\n}",
+            "    sky_preset: vec2<f32>,\n    air: ArchAir,\n) -> ArchCloudSample {",
+            "let haze_col = nvf_archetype_air_haze(air, sky_preset) * (1.0 - out_trans);",
+            "return arch_sky_grade(air.haze.rgb, sky_preset);",
+            "let rho = exp(-h_cam / air.beam.y);",
+            "let ray_tau = clamp((rho_sum / 8.0) * air_span * air.beam.x * cover_gate * elev_env, 0.0, air.beam.z);",
+            "let phase_ray = min(arch_hg(cos_t, air.haze.w), air.beam.w) * smoothstep(0.10, 0.55, cos_t);",
+            "let beam_sun = select(vc_arch.sun_color.rgb, air.sun.rgb, air.sun.w > 0.5);",
+            "let l_air = beam_sun * (phase_ray * lit_frac * (1.0 - t_air) * 1.15 * beam_scale);",
+        ] {
+            assert!(march.contains(line), "march: {line}");
+        }
+        let trace = include_str!("medium_trace.wesl").replace('\r', "");
+        assert!(trace.contains("return ArchAir(nvf_aerial.air_haze, nvf_aerial.air_beam, nvf_aerial.air_sun);"));
+        assert_eq!(trace.matches("noise_sampler, nvf_aerial.preset.xy, medium_arch_air());").count(), 2, "both of the march's calls");
+        assert!(trace.contains("nvf_archetype_air_haze(medium_arch_air(), nvf_aerial.preset.xy)"), "the mirror's far haze");
+    }
+
     /// The defaults are the look tuned by eye from stills on 13 Dec 2026, key for key (every
     /// field named, so a key added later must be placed here too); the keys not in that look keep
     /// their off values; the global density stays 1.
@@ -5345,7 +5436,7 @@ mod tests {
         }
         // The high layer at 0: no terms, the cirrus veil as shipped, nothing read.
         for (upper, amount) in [(0.0f32, 0.3f32), (0.8, 0.1), (1.0, 1.0)] {
-            assert_eq!(high_layer_terms(&s, upper, amount, Vec4::new(3.0, 5.0, 0.5, 0.0), 123.4), (Vec3::ZERO, Vec4::ZERO));
+            assert_eq!(high_layer_terms(&s, upper, amount, Vec4::new(3.0, 5.0, 0.5, 0.0), 123.4), (Vec3::ZERO, Vec4::ZERO, Vec2::ZERO));
         }
         // deckfog at 0: the clouds' aerial perspective at their own distance, behind its switch.
         assert_eq!(s.uniform_deck_fog(), 0.0);
@@ -5361,7 +5452,7 @@ mod tests {
         // highbreak at 0: the high layer's cells by the old function, behind its switch.
         assert_eq!(s.uniform_high_break(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
-        // march, the uniform's lab21.zw unread here and no lab22. The edge keys left out of the look
+        // march, the uniform's lab21.zw the high layer's drift phase (#8209) and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant. lab9.w only gates the march's own
         // flash (cloud_flash.rs), in its three places.
         let (march, field, ibl) =
@@ -6573,9 +6664,9 @@ mod tests {
         // The terms: high times the larger of the upper layer and the amount times the day's cover
         // (0.5 without the day keys); the veil's fade.
         let e = EdgeLab { high: 1.0, highscale: 9.0, highwisp: 0.3, ..EdgeLab::OFF };
-        let (t, l20) = high_layer_terms(&e, 0.6, 0.29, Vec4::ZERO, 10.0);
+        let (t, l20, _) = high_layer_terms(&e, 0.6, 0.29, Vec4::ZERO, 10.0);
         assert!((t.x - 0.3).abs() < 1e-6 && t.y == 4.0 && t.z == 0.3 && l20.z == 1.0, "{t} {l20}");
-        let (t, _) = high_layer_terms(&e, 0.0, 0.29, Vec4::ZERO, 10.0);
+        let (t, _, _) = high_layer_terms(&e, 0.0, 0.29, Vec4::ZERO, 10.0);
         assert!((t.x - 0.145).abs() < 1e-6, "an empty layer 0: the amount: {t}");
         let half = EdgeLab { high: 0.5, ..e };
         assert!((high_layer_terms(&half, 0.6, 0.29, Vec4::ZERO, 10.0).0.x - 0.15).abs() < 1e-6);
@@ -6612,22 +6703,136 @@ mod tests {
         }
         let share = |n: u32| n as f32 / 2000.0;
         assert!((share(none) - 0.35).abs() < 0.08 && (share(patch) - 0.45).abs() < 0.08 && (share(sheet) - 0.20).abs() < 0.08, "{none} {patch} {sheet}");
-        // Its own drift: slow, across the low clouds', wrapped far away: continuous from the clock's
-        // start (no wrap just after 0, as there was with the drift starting at 0) through the
-        // first 59,900 seconds (the x wrap comes at 2^22 / 70, about 59,918), and held to the wrap.
-        let a = high_drift(100.0);
-        let b = high_drift(101.0);
+        // Its own drift: slow, across the low clouds'; half the wrap on each axis at the clock's
+        // start, as before #8209, and continuous from there to its first wrap half a cycle on
+        // (the wraps themselves: `high_drift_wrap_is_hidden_by_its_second_phase`).
+        assert_eq!(high_drift(0.0), (Vec2::splat((HIGH_DRIFT_WRAP * 0.5) as f32), 0.0, 0.0));
+        let a = high_drift(100.0).0;
+        let b = high_drift(101.0).0;
         assert!((b - a).length() < 100.0 && (b - a).dot(Vec2::new(180.0, 110.0)) < 0.0);
-        let mut prev = high_drift(0.0);
-        for i in 1..=5_990 {
-            let d = high_drift(f64::from(i) * 10.0);
+        let mut prev = high_drift(0.0).0;
+        for i in 1..(HIGH_DRIFT_CYCLE * 0.05) as u32 {
+            let d = high_drift(f64::from(i) * 10.0).0;
             assert!((d - prev).length() < 1_000.0, "a wrap at {} s", i * 10);
             prev = d;
         }
-        assert!(high_drift(1.0e9).max_element() < HIGH_DRIFT_WRAP as f32);
         // Nothing of it in the shadow field, the cloud IBL or the ground map.
         for src in [include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl")] {
             assert!(!src.contains("lab19.y") && !src.contains("lab20.") && !src.contains("lab21."));
+        }
+    }
+
+    /// How far the high layer's second drift phase stands from the first: half a cycle of the
+    /// drift, world units (cloud_archetype_march.wesl `ARCH_HIGH_PHASE_STEP`, [`high_drift`]).
+    const HIGH_DRIFT_PHASE_STEP: [f32; 2] = [-2_016_000.0, 1_296_000.0];
+
+    /// A made-up stand-in for the high layer's reads (#8209): repeating waves along turned axes at
+    /// periods that are no whole number of one another and scale with `highscale`, as the shader's
+    /// texture reads are (cloud_archetype_march.wesl `arch_eval_high`); the textures themselves are
+    /// not needed to show where a jump of the drift would show.
+    fn high_read_stand_in(p: Vec2, scale: f64) -> f64 {
+        const READS: [(f64, f64); 6] =
+            [(0.0, 56_250.0), (6.5, 134_750.0), (-5.5, 144_500.0), (4.0, 30_800.0), (-6.0, 16_170.0), (90.0, 15_000.0)];
+        let wind = f64::atan2(-0.5408, 0.8412);
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        READS
+            .iter()
+            .enumerate()
+            .map(|(i, &(turn, period))| {
+                let a = wind + turn.to_radians();
+                let along = x * a.cos() + y * a.sin();
+                (std::f64::consts::TAU * along / (period * scale) + i as f64).cos()
+            })
+            .sum()
+    }
+
+    /// The layer as the march draws it at cloud clock `t`, for a point `x` of its shell: the
+    /// first phase's read mixed with the second phase's by the fade, the second phase's drift
+    /// summed in f32 as the shader sums it.
+    fn high_layer_seen(t: f64, x: Vec2, scale: f64) -> f64 {
+        let (d, fade, side) = high_drift(t);
+        let first = high_read_stand_in(x + d, scale);
+        if fade <= 0.0 {
+            return first;
+        }
+        let second = high_read_stand_in(x + d + side * Vec2::from(HIGH_DRIFT_PHASE_STEP), scale);
+        first + (second - first) * f64::from(fade)
+    }
+
+    #[test]
+    fn high_drift_wrap_is_hidden_by_its_second_phase() {
+        // The step is half a cycle of the drift, and the march's constant is the same.
+        for axis in 0..2 {
+            assert_eq!(f64::from(HIGH_DRIFT_PHASE_STEP[axis]), HIGH_DRIFT_PER_SEC[axis] * HIGH_DRIFT_CYCLE * 0.5);
+        }
+        assert!(include_str!("cloud_archetype_march.wesl")
+            .contains("const ARCH_HIGH_PHASE_STEP: vec2<f32> = vec2<f32>(-2016000.0, 1296000.0);"));
+        let points = [Vec2::ZERO, Vec2::new(12_345.0, -67_890.0), Vec2::new(-150_000.0, 98_000.0), Vec2::new(301_000.0, 4_000.0)];
+        let (half, eps) = (HIGH_DRIFT_CYCLE * 0.5, 1.0e-3);
+        let mut raw_jumps = 0;
+        // The first phase wraps at half a cycle and every cycle after (and before the clock's
+        // start: a clock moved back); the second phase at every whole cycle.
+        for k in -2..=6 {
+            for wrap in [half + f64::from(k) * HIGH_DRIFT_CYCLE, f64::from(k) * HIGH_DRIFT_CYCLE] {
+                let (before, after) = (high_drift(wrap - eps), high_drift(wrap + eps));
+                for scale in [0.25, 1.0, 2.3, 4.0] {
+                    for &x in &points {
+                        let (a, b) = (high_layer_seen(wrap - eps, x, scale), high_layer_seen(wrap + eps, x, scale));
+                        assert!((a - b).abs() < 0.01, "a jump at {wrap} s (scale {scale}, {x}): {a} -> {b}");
+                        let raw = high_read_stand_in(x + before.0, scale) - high_read_stand_in(x + after.0, scale);
+                        if raw.abs() > 0.1 {
+                            raw_jumps += 1;
+                        }
+                    }
+                }
+                // At the first phase's wrap only the second phase shows; at the second's, none of it.
+                let whole = (wrap - half).rem_euclid(HIGH_DRIFT_CYCLE) < 1.0 || (wrap - half).rem_euclid(HIGH_DRIFT_CYCLE) > HIGH_DRIFT_CYCLE - 1.0;
+                if whole {
+                    assert!(before.1 > 0.999 && after.1 > 0.999 && before.2 == -1.0 && after.2 == 1.0, "{wrap}: {before:?} {after:?}");
+                } else {
+                    assert_eq!((before.1, after.1), (0.0, 0.0), "{wrap}");
+                }
+            }
+        }
+        // The test would see a jump: without the second phase the reads move at the wraps.
+        assert!(raw_jumps > 50, "{raw_jumps}");
+        // The fade: continuous, 0 outside its window and smooth within it; both phases held to
+        // 0..2^23 on each axis; the march reads twice only within the window.
+        let mut last = high_drift(half - HIGH_DRIFT_FADE - 50.0);
+        assert_eq!(last.1, 0.0);
+        let mut t = half - HIGH_DRIFT_FADE - 50.0;
+        while t < half + HIGH_DRIFT_FADE + 50.0 {
+            t += 0.5;
+            let now = high_drift(t);
+            assert!((now.1 - last.1).abs() < 0.003, "{t}: {} -> {}", last.1, now.1);
+            last = now;
+        }
+        assert_eq!(last.1, 0.0);
+        let mut twice = 0;
+        for i in 0..200_000 {
+            let t = f64::from(i) * 7.31 - 300_000.0;
+            let (d, fade, side) = high_drift(t);
+            let second = d + side * Vec2::from(HIGH_DRIFT_PHASE_STEP);
+            for v in [d, second] {
+                assert!(v.min_element() >= 0.0 && f64::from(v.max_element()) <= HIGH_DRIFT_WRAP, "{t}: {v}");
+            }
+            if fade > 0.0 {
+                twice += 1;
+            }
+        }
+        let share = f64::from(twice) / 200_000.0;
+        assert!((share - 2.0 * HIGH_DRIFT_FADE / HIGH_DRIFT_CYCLE).abs() < 0.002, "{share}");
+        // Through the window the layer seen moves only by its drift and the fade's turn: at 1 s
+        // steps no change larger than the stand-in's waves at the drift's speed allow plus the
+        // fade's steepest second (smoothstep's 1.5 over the window) times the stand-in's range.
+        let speed = Vec2::from([HIGH_DRIFT_PER_SEC[0] as f32, HIGH_DRIFT_PER_SEC[1] as f32]).length() as f64;
+        let waves: f64 = [56_250.0, 134_750.0, 144_500.0, 30_800.0, 16_170.0, 15_000.0].iter().map(|p| std::f64::consts::TAU * speed / p).sum();
+        let bound = waves + 1.5 / HIGH_DRIFT_FADE * 12.0;
+        let mut prev = high_layer_seen(half - 400.0, points[1], 1.0);
+        for i in 1..=800 {
+            let now = high_layer_seen(half - 400.0 + f64::from(i), points[1], 1.0);
+            assert!((now - prev).abs() < bound, "{i}: {prev} -> {now}");
+            prev = now;
         }
     }
 

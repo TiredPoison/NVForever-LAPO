@@ -341,6 +341,33 @@ struct HudTiles<'w> {
     bars: Option<Res<'w, crate::hud::HudView>>,
     compass: Option<Res<'w, crate::compass::CompassView>>,
     glance: Option<Res<'w, crate::pipboy::glance::Glance>>,
+    menus_hidden: Option<Res<'w, crate::free_cam::MenusHidden>>,
+}
+
+/// `tm` (ToggleMenus, `crate::free_cam::MenusHidden`) on the tile HUD: what
+/// `free_cam::hide_menus` hides of the hand-built HUD is not shown, the corners with the
+/// compass, the crippled limbs, the need words and the meters, the crosshair and its
+/// prompt, the enemy's bar, the corner and quest messages; the subtitles stay, as the
+/// hand-built ones do [design, #9271].
+pub(crate) fn menus_hidden(shown: fnv_game::ui_hud::Shown) -> fnv_game::ui_hud::Shown {
+    fnv_game::ui_hud::Shown {
+        corners: false,
+        sneak: false,
+        reticle: false,
+        enemy: false,
+        quests: false,
+        messages: false,
+        info: false,
+        location: false,
+        xp: false,
+        radiation: false,
+        breath: false,
+        limbs: false,
+        needs: false,
+        ammo_label: false,
+        condition: false,
+        ..shown
+    }
 }
 
 impl HudTiles<'_> {
@@ -390,7 +417,7 @@ impl HudTiles<'_> {
         let needs = need(RAD_LEVEL)
             || (hardcore && [DEHYDRATION, HUNGER, SLEEP_DEPRIVATION].into_iter().any(need))
             || self.player_limbs.as_ref().is_some_and(|l| (25..=30).any(|code| l.crippled(code)));
-        fnv_game::ui_hud::Shown {
+        let shown = fnv_game::ui_hud::Shown {
             root,
             aiming: playing && self.zoom.as_ref().is_some_and(|z| z.aimed),
             corners,
@@ -412,6 +439,11 @@ impl HudTiles<'_> {
             needs: corners && needs,
             ammo_label: corners && weapon.ammo.is_some() && weapon.abbrev.as_ref().is_some_and(|s| !s.is_empty()),
             condition: corners && weapon.condition.is_some(),
+        };
+        if self.menus_hidden.as_ref().is_some_and(|h| h.0) {
+            menus_hidden(shown)
+        } else {
+            shown
         }
     }
 
@@ -553,15 +585,23 @@ impl HudTiles<'_> {
                     .collect()
             }),
         };
+        // One reading for the word and its colour (#9054).
+        let sneak = shown.sneak.then(|| crate::hud::sneak_now(game));
         fnv_game::ui_hud::Texts {
             radiation_word: crate::radiation::WORD.into(),
             radiation_value: crate::radiation::value_text(game.radiation().resisted),
             xp_label: crate::xp_meter::XP_WORD.into(),
             xp_level_up: crate::xp_meter::LEVEL_UP_WORD.into(),
             needs: crate::hud_needs::texts(&self.sim),
-            sneak: shown.sneak.then(|| crate::hud::sneak_now(game).word().to_string()),
+            sneak: sneak.map(|s| s.word().to_string()),
+            sneak_warning: sneak.is_some_and(crate::hud::Sneak::warning),
             prompt_key: prompt.as_ref().map(|p| p.key_text().to_string()),
             prompt_verb: prompt.map(|p| if frame.prompt.as_ref().is_some_and(|p| p.locked) { "Open".into() } else { p.action }),
+            // Straight from the target, as the hand-built prompt and crosshair read it
+            // (`reticle::Prompt::bound` passes `Targeted::crime` through, and
+            // `reticle::draw` reads it whether or not a prompt shows), so both HUDs
+            // redden over the same targets (#9093).
+            target_crime: self.target.as_ref().and_then(|t| t.0.as_ref()).is_some_and(|t| t.crime),
             frame,
         }
     }
@@ -588,7 +628,7 @@ pub(crate) fn settle_hud_for_test(world: &mut World, eager: bool) -> bool {
 /// frame with nothing changed writes nothing [design: the maintainer's review of #902].
 #[derive(Default)]
 struct MenusWritten {
-    message: Option<(menus::BoxShown, Option<usize>)>,
+    message: Option<(menus::BoxShown, (Option<usize>, usize))>,
     quantity: Option<(fnv_ui::TileId, menus::Amount)>,
     quantity_text_scale:Option<f32>,
     /// T15b: the Wait / Sleep menu.
@@ -687,15 +727,16 @@ impl MenuTiles<'_, '_> {
         let showing = game.front_box().map(|b| b.serial);
         let written = &mut *self.written;
         let ui = &mut game.ui_tree;
-        match (message, self.panel.as_ref().and_then(|p| p.view.as_ref().map(|v| (v, p.framed())))) {
+        match (message, self.panel.as_ref().and_then(|p| p.view.as_ref().map(|v| (v, (p.framed(), p.first))))) {
             (Some(menu), Some((view, selected))) => {
                 let now = menus::BoxShown { menu, showing, view: view.clone() };
                 let was = written.message.as_ref();
                 let another = menus::another_box(was.map(|(b, _)| b), &now);
+                let scrolled = !another && was.is_some_and(|(_, s)| s.1 != selected.1);
                 if another || was.is_some_and(|(_, s)| *s != selected) {
                     {
                         let size = fonts.menu_measure(&menus::fonts(ui, menu));
-                        menus::write_message(ui, view, selected, another, &size);
+                        menus::write_message(ui, view, selected.0, selected.1, another, &size);
                     }
                     // The fonts again: the rows are new and the tree was worked out, and a
                     // measure is kept, so a font not loaded yet would stay at 0 x 0.
@@ -703,6 +744,9 @@ impl MenuTiles<'_, '_> {
                     menus::write_text_sizes(ui, menu, &mut written.sizes[0], &size);
                     if another && menus::message_status(ui).yes() {
                         info!("{}", menus::describe_message(ui, view));
+                    }
+                    if scrolled && menus::message_status(ui).yes() {
+                        info!("tiles: {} shows its buttons from {} of {}", menus::MESSAGE_MENU, selected.1, view.buttons.len());
                     }
                     written.message = Some((now, selected));
                 } else {
@@ -784,6 +828,11 @@ impl MenuTiles<'_, '_> {
     }
 }
 
+/// System set containing [`write`] so downstream UI systems (such as `mods_native::sync_native_mcm`)
+/// can order strictly after tile availability checks without exposing private `SystemParam` types [design].
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub(crate) struct TilesWriteSet;
+
 #[allow(clippy::too_many_arguments)]
 fn write(
     mut script: ResMut<ScriptState>,
@@ -797,6 +846,8 @@ fn write(
     mut menu_tiles: MenuTiles,
     mut mods_entry: ResMut<crate::pause::ModsEntry>,
     mut start_names: Local<mods::KeptNames>,
+    native_cfg: Option<Res<crate::pause::mods_native::NativeMcmConfig>>,
+    mut legacy_mods_avail: Option<ResMut<crate::pause::mods_native::LegacyModsAvailable>>,
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
     let before = counts_on().then(|| rt.game.ui_tree.trait_write_counts());
@@ -815,11 +866,20 @@ fn write(
     }
     let menus_span = info_span!("tiles::write::menus").entered();
     // T11: the pause column's Mods entry, while a mod's tiles are in the start menu.
+    // When opt-in Native MCM is enabled, record legacy availability in LegacyModsAvailable
+    // and let mods_native::sync_native_mcm own ModsEntry authoritatively [design].
     let ui_files = rt.game.ui_files.as_deref().map(|f| f as &dyn fnv_ui::Source);
-    let mods_now = crate::pause::ModsEntry(mods::available(*menus, &rt.game.ui_tree, ui_files, &mut start_names));
-    if *mods_entry != mods_now {
-        info!("tiles: {}", if mods_now.0 { "a mod's tiles in StartMenu: the pause menu has a Mods entry" } else { "no Mods entry in the pause menu" });
-        *mods_entry = mods_now;
+    let legacy_now = !rt.game.cfg.native_mcm
+        && mods::available(*menus, &rt.game.ui_tree, ui_files, &mut start_names);
+    if let Some(avail) = legacy_mods_avail.as_deref_mut() {
+        avail.0 = legacy_now;
+    }
+    if !native_cfg.as_deref().is_some_and(|c| c.enabled) {
+        let mods_now = crate::pause::ModsEntry(legacy_now);
+        if *mods_entry != mods_now {
+            info!("tiles: {}", if mods_now.0 { "a mod's tiles in StartMenu: the pause menu has a Mods entry" } else { "no Mods entry in the pause menu" });
+            *mods_entry = mods_now;
+        }
     }
     menu_tiles.write(&mut rt.game, *menus, &mut fonts, hud.sim.world.calendar().ok());
     drop(menus_span);
@@ -1181,7 +1241,7 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
             .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
-            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
+            .add_systems(Update, write.in_set(TilesWriteSet).after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))
@@ -1254,6 +1314,37 @@ mod tests {
     use super::*;
     use fnv_ui::{MemSource, Ui};
 
+    /// `tm` hides the crippled limbs and the need words of the tile HUD with the rest of
+    /// what the hand-built `tm` hides; the menu root and the subtitles stay (#9271).
+    #[test]
+    fn tm_hides_the_tile_limbs_and_need_words() {
+        let all = fnv_game::ui_hud::Shown {
+            root: true,
+            aiming: true,
+            corners: true,
+            sneak: true,
+            reticle: true,
+            enemy: true,
+            quests: true,
+            messages: true,
+            subtitles: true,
+            info: true,
+            location: true,
+            xp: true,
+            radiation: true,
+            breath: true,
+            limbs: true,
+            needs: true,
+            ammo_label: true,
+            condition: true,
+        };
+        let hidden = menus_hidden(all);
+        assert!(!hidden.limbs && !hidden.needs);
+        assert!(!hidden.corners && !hidden.reticle && !hidden.info && !hidden.enemy && !hidden.messages && !hidden.quests && !hidden.location);
+        assert!(!hidden.xp && !hidden.radiation && !hidden.breath && !hidden.sneak && !hidden.ammo_label && !hidden.condition);
+        assert!(hidden.root && hidden.subtitles && hidden.aiming);
+    }
+
     #[test]
     fn string_metrics_install_when_source_arrives_and_again_after_restore() {
         fn install(files: MenuFiles, mut scripts: ResMut<ScriptState>) {
@@ -1285,7 +1376,7 @@ mod tests {
             assert_eq!(game.ui_extra.measure.as_ref().unwrap()(9.0, "ab", 0.0), (12.0, 34.0, 1.0));
             let snapshot = game.snapshot();
             let world = fnv_sim::World::restore(game.world.forms, game.world.placed, &snapshot.sim).unwrap();
-            *game = fnv_game::Game::restore(game.data, world, game.cfg, &snapshot).unwrap();
+            *game = fnv_extender::restore(game.data, world, game.cfg, &snapshot).unwrap();
             assert!(game.ui_extra.measure.is_none());
         }
         // This is the same installation used before the restart/load script runners.
@@ -1308,7 +1399,7 @@ mod tests {
         }
         assert_eq!(written.fallbacks.len(), 1);
         written.warn_fallback(menus::QUANTITY_MENU, menus::Tiled::No("path missing".into()));
-        written.warn_fallback(menus::MESSAGE_MENU, menus::Tiled::No("button rows exceed LIST_MOST (420); scrolling is not built".into()));
+        written.warn_fallback(menus::MESSAGE_MENU, menus::Tiled::No("shown button rows exceed LIST_MOST (420)".into()));
         assert_eq!(written.fallbacks.len(), 3);
     }
 

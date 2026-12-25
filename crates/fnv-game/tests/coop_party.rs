@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
 const KEY: u32 = 0x700;
+const DELIVERY_PERK: u32 = 0x702;
 const CASH: u32 = 0x701;
 const QC: u32 = 0x900;
 const CLERK: u32 = 0x920;
@@ -48,6 +49,13 @@ const T_FAREWELL: u32 = 0x939;
 const I_FAREWELL: u32 = 0xA0A;
 const T_HIRE: u32 = 0x93A;
 const I_HIRE: u32 = 0xA0B;
+const S_BOX: u32 = 0x950;
+const BOX_BASE: u32 = 0x951;
+const BOX_REF: u32 = 0x351;
+/// A second box whose script does not name the clerk.
+const S_OTHER: u32 = 0x952;
+const OTHER_BASE: u32 = 0x953;
+const OTHER_REF: u32 = 0x353;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
@@ -57,6 +65,8 @@ const SHOW_BARTER_MENU: u16 = 0x1173;
 const SET_PLAYER_TEAMMATE: u16 = 0x11C5;
 const GET_ITEM_COUNT: u16 = 47;
 const GET_ACTOR_VALUE: u16 = 14;
+const GET_STAGE: u16 = 58;
+const GET_IN_SAME_CELL: u16 = 32;
 const SPEECH: u32 = 43;
 
 fn u32b(v: u32) -> Vec<u8> {
@@ -100,6 +110,33 @@ fn speaks_well() -> Subrecord {
     sub(b"CTDA", d)
 }
 
+/// A condition on the subject (the speaker): `function param <cmp> value`, `cmp` the CTDA's
+/// type byte (0x00 equal, 0x60 greater or equal).
+fn on_speaker(cmp: u8, value: f32, function: u16, param: u32) -> Subrecord {
+    let mut d = vec![cmp, 0, 0, 0];
+    d.extend(value.to_le_bytes());
+    d.extend(function.to_le_bytes());
+    d.extend([0, 0]);
+    d.extend(param.to_le_bytes());
+    d.extend([0u8; 4]);
+    d.extend(0u32.to_le_bytes());
+    d.extend([0u8; 4]);
+    sub(b"CTDA", d)
+}
+
+/// The greeting's conditions ([`Opts`]).
+fn hello_conds(needs_key: bool, story: bool) -> Vec<Subrecord> {
+    let mut c = Vec::new();
+    if needs_key {
+        c.push(carries(KEY));
+    }
+    if story {
+        c.push(on_speaker(0x60, 10.0, GET_STAGE, QC));
+        c.push(on_speaker(0x00, 1.0, GET_IN_SAME_CELL, FormId::PLAYER_REF.0));
+    }
+    c
+}
+
 fn info(id: u32, flags: u16, text: &str, conds: Vec<Subrecord>, end: Vec<Subrecord>) -> Vec<u8> {
     let trdt = [u32b(0), u32b(50), vec![0; 4], vec![1, 0, 0, 0], u32b(0), vec![0; 4]].concat();
     let mut s = vec![sub(b"DATA", vec![0, 0, flags as u8, (flags >> 8) as u8]), sub(b"QSTI", u32b(QC))];
@@ -123,6 +160,10 @@ struct Opts {
     hello_flags: u16,
     /// A trade topic (its result opens the barter menu).
     trade: bool,
+    /// The trade line is flagged Goodbye, as a vendor's usually is.
+    goodbye_trade: bool,
+    /// The unflagged trade line is the clerk's answer to the GOODBYE topic.
+    trade_is_goodbye_topic: bool,
     /// A question with a yes of its own (a line's own choices).
     submenu: bool,
     /// The greeting is for whoever carries the key: no one else is greeted at all.
@@ -136,26 +177,56 @@ struct Opts {
     farewell: bool,
     /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
     companion: bool,
+    /// The greeting is a story step's (#8918, Trudy's in Ghost Town Gunfight): said once the
+    /// quest is at stage 10, to a player in the clerk's cell (`GetStage QClerk >= 10`,
+    /// `GetInSameCell PlayerRef == 1`, both on the clerk).
+    hello_story: bool,
+    /// Two triggers beside the clerk that take the player's controls every frame the player
+    /// is inside, as V22AngelaWilliamsTalkTrigger does (#6807): one while the clerk lives (its
+    /// script names the clerk), one whatever the clerk does.
+    boxes: bool,
+    delivery_rewards: bool,
+}
+
+/// A script compiled from its source at load (it declares a string variable, which makes
+/// the build compile it).
+fn source_script(fid: u32, edid: &str, source: &str) -> Vec<u8> {
+    let mut subs = unit(0, &script(&[(0, None, Vec::new())]), &[(1, "sSource", 0)], &[]);
+    subs.push(sub(b"SCTX", format!("scn {edid}\nstring_var sSource\n{source}").into_bytes()));
+    record(b"SCPT", 0, fid, &[vec![sub(b"EDID", z(edid))], subs].concat())
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion } = o;
+    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story, boxes, delivery_rewards } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
-    let qust = record(
-        b"QUST",
-        0,
-        QC,
-        &[sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])],
-    );
+    let reward = |value: i32| st(0x1204, &[le16(1), vec![b'n'], value.to_le_bytes().to_vec()].concat());
+    let mut quest = vec![sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
+    if delivery_rewards {
+        quest.extend(unit(0, &reward(-10), &[], &[]));
+    }
+    let qust = record(b"QUST", 0, QC, &quest);
     let npc = [record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]), record(b"NPC_", 0, CLERK, &[sub(b"EDID", z("Clerk"))])].concat();
     // Delivering the key: it is taken from the player, caps are paid, the quest moves on.
     let body = [item_call(REMOVE_ITEM, 2, 1), item_call(ADD_ITEM, 3, 50), set_stage(4, 10)].concat();
-    let deliver = unit(0, &body, &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC]);
+    let deliver = if delivery_rewards {
+        // RewardKarma before and after SetStage, then player.AddPerk (SCRO 5).
+        let perk = [le16(0x1C), le16(1), st(0x1176, &[le16(1), vec![b'r'], le16(5)].concat())].concat();
+        unit(0, &[reward(2), body, reward(7), perk].concat(), &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC, DELIVERY_PERK])
+    } else {
+        unit(0, &body, &[], &[FormId::PLAYER_REF.0, KEY, CASH, QC])
+    };
     // A repair service: its result opens a menu, on the screen of the game that runs it.
     let repair = unit(0, &[le16(0x1C), le16(1), st(SHOW_REPAIR_MENU, &le16(0))].concat(), &[], &[FormId::PLAYER_REF.0]);
     // A vendor's trade: its result opens the barter menu, which a guest runs on its own game.
     let barter = unit(0, &[le16(0x1C), le16(1), st(SHOW_BARTER_MENU, &le16(0))].concat(), &[], &[FormId::PLAYER_REF.0]);
-    let trade_topic = if trade { topic(T_TRADE, "TestTrade", topic_type::TOPIC, 2, info(I_TRADE, 0, "Let's trade", vec![], barter)) } else { Vec::new() };
+    let trade_line = info(I_TRADE, if goodbye_trade { info_flag::GOODBYE } else { 0 }, "Let's trade", vec![], barter);
+    let (goodbye_line, trade_topic) = if trade_is_goodbye_topic {
+        (trade_line, Vec::new())
+    } else {
+        let bye = info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]));
+        let trade_topic = if trade { topic(T_TRADE, "TestTrade", topic_type::TOPIC, 2, trade_line) } else { Vec::new() };
+        (bye, trade_topic)
+    };
     let ask = if submenu {
         [
             topic(T_ASK, "TestAsk", topic_type::TOPIC, 2, info(I_ASK, 0, "Will you help?", vec![sub(b"TCLT", u32b(T_YES))], unit(0, &[], &[], &[]))),
@@ -170,8 +241,8 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
-        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))),
-        topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))),
+        topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, goodbye_line),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
         topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", vec![speaks_well()], unit(0, &[], &[], &[]))),
@@ -185,14 +256,28 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let placed = record(b"ACHR", 0, CLERK_REF, &[sub(b"EDID", z("ClerkREF")), sub(b"NAME", u32b(CLERK)), sub(b"DATA", vec![0; 24])]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("ClerkCell"))]);
     let intercom_ref = if intercom { record(b"REFR", 0, TACT_REF, &[sub(b"EDID", z("IntercomREF")), sub(b"NAME", u32b(TACT_BASE)), sub(b"DATA", vec![0; 24])]) } else { Vec::new() };
+    let acti = |id: u32, edid: &str, script: u32| record(b"ACTI", 0, id, &[sub(b"EDID", z(edid)), sub(b"SCRI", u32b(script))]);
+    let box_ref = |id: u32, edid: &str, base: u32| record(b"REFR", 0, id, &[sub(b"EDID", z(edid)), sub(b"NAME", u32b(base)), sub(b"DATA", vec![0; 24])]);
+    let (box_refs, box_forms) = if boxes {
+        let scripts = [
+            source_script(S_BOX, "ClerkBoxScript", "begin OnTrigger player\nif ClerkREF.GetDead == 0\nDisablePlayerControls\nendif\nend\n"),
+            source_script(S_OTHER, "OtherBoxScript", "begin OnTrigger player\nDisablePlayerControls\nend\n"),
+        ];
+        let bases = [acti(BOX_BASE, "ClerkBox", S_BOX), acti(OTHER_BASE, "OtherBox", S_OTHER)];
+        ([box_ref(BOX_REF, "ClerkBoxREF", BOX_BASE), box_ref(OTHER_REF, "OtherBoxREF", OTHER_BASE)].concat(), [top(b"SCPT", &scripts.concat()), top(b"ACTI", &bases.concat())].concat())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let tact = if intercom { top(b"TACT", &record(b"TACT", 0, TACT_BASE, &[sub(b"EDID", z("Intercom"))])) } else { Vec::new() };
-    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed, intercom_ref].concat()));
+    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed, intercom_ref, box_refs].concat()));
     [
         tes4(),
         top(b"MISC", &[misc(KEY, "TestKey"), misc(CASH, "TestCash")].concat()),
+        if delivery_rewards { top(b"PERK", &record(b"PERK", 0, DELIVERY_PERK, &[sub(b"EDID", z("DeliveryPerk")), sub(b"DATA", vec![0, 1, 1, 1, 0])])) } else { Vec::new() },
         top(b"NPC_", &npc),
         top(b"QUST", &qust),
         tact,
+        box_forms,
         top(b"DIAL", &dial),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
@@ -223,13 +308,14 @@ fn fixture_opts(o: Opts) -> Fixture {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &j, &refs);
-    assert!(data.issues.is_empty(), "{:?}", data.issues);
+    // The boxes' scripts are compiled from their source, which is counted.
+    assert!(o.boxes || data.issues.is_empty(), "{:?}", data.issues);
     Fixture { data, forms, refs }
 }
 
 fn game(f: &Fixture, guest: bool) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     g.coop_guest = guest;
     // The fixture's reference has no cell of its own: put it in the shop.
@@ -316,6 +402,50 @@ fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let r = host.party_pick(1, Some(guest), &items(&[]), bye, FormId(I_BYE));
     assert_eq!(r.then, Then::Ended);
     assert!(host.party.talks.is_empty() && host.dialogue.is_none());
+}
+
+#[test]
+fn the_delivery_line_resumes_its_own_rewards_after_the_stage_script() {
+    use fnv_game::actor_values::KARMA;
+    use fnv_game::coop_joint::{ClaimedStage, Source};
+    use fnv_game::coop_party::{TraitChange, Traits};
+    let f = fixture_opts(Opts { delivery_rewards: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.party.traits.insert(1, Traits { stats: BTreeMap::from([(KARMA, 995.0)]), ..Default::default() });
+    let r = open(&mut host, guest, &[(KEY, 1)]);
+    let at = choices(&r).iter().position(|&i| i == FormId(I_DELIVER)).unwrap();
+    host.party_pick(1, Some(guest), &items(&[(KEY, 1)]), at, FormId(I_DELIVER));
+    let line = Some(Source::Line { info: FormId(I_DELIVER), end: true });
+    let stage = Some(Source::Stage { quest: FormId(QC), stage: 10 });
+    assert_eq!(host.quests[&FormId(QC)].stage(), 10);
+    assert_eq!(host.party.traits[&1].stats[&KARMA], 994.0);
+    assert!(!host.player.perks.contains_key(&FormId(DELIVERY_PERK)));
+    assert_eq!(
+        host.party.changed,
+        vec![
+            (1, TraitChange { karma: 2.0, source: line, perks: vec![(FormId(DELIVERY_PERK), 1)], ..Default::default() }),
+            (1, TraitChange { karma: -10.0, source: stage, ..Default::default() }),
+            (1, TraitChange { karma: 7.0, source: line, ..Default::default() }),
+        ]
+    );
+
+    let mut home = game(&f, false);
+    let initial = home.change_karma(0.0, "a reading");
+    home.change_karma(995.0 - initial, "starting karma");
+    home.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    for (_, change) in &host.party.changed {
+        home.party_apply_traits(change);
+    }
+    assert_eq!(home.change_karma(0.0, "live"), 994.0);
+    for source in [line, stage] {
+        assert!(home.player.claims.live.iter().any(|a| Some(a.source) == source && a.karma));
+    }
+    home.player.claims.stages.insert(FormId(QC), vec![ClaimedStage { stage: 10, line: Some((FormId(I_DELIVER), true)) }]);
+    home.replay_claims();
+    assert_eq!(home.quests[&FormId(QC)].stage(), 10);
+    assert_eq!(home.change_karma(0.0, "after replay"), 994.0);
+    assert_eq!(home.player.perks.get(&FormId(DELIVERY_PERK)), Some(&1));
+    assert!(home.player.claims.paid.is_empty());
 }
 
 #[test]
@@ -856,7 +986,7 @@ fn an_npc_nothing_has_moved_is_where_the_plugin_placed_it() {
     let f = fixture();
     // Not materialised: no state of its own (a seated NPC on its furniture is like this).
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     assert!(g.world.peek(clerk()).is_none(), "nothing has touched the clerk");
     let (space, _) = g.space_pos(clerk()).expect("the plugin's placement is its place");
@@ -1253,4 +1383,142 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn a_guests_goodbye_trade_line_opens_the_barter_on_its_own_screen_and_ends_the_talk() {
+    // #8568: a vendor's trade line carries the Goodbye flag, so it was asked of the host and the
+    // barter menu opened on the host's screen.
+    check_guest_goodbye_trade(&fixture_opts(Opts { trade: true, goodbye_trade: true, no_repair: true, ..Opts::default() }));
+}
+
+#[test]
+fn an_unflagged_goodbye_topic_trade_also_releases_the_vendor() {
+    // The topic ends the conversation even though its line has no Goodbye flag.
+    check_guest_goodbye_trade(&fixture_opts(Opts { trade_is_goodbye_topic: true, no_repair: true, ..Opts::default() }));
+}
+
+#[test]
+fn a_goodbye_topic_trade_asked_for_as_the_line_begins_opens_before_the_talk_ends() {
+    // The trade waits for the line (#9764) and is dropped with the talk, so it opens first.
+    let mut f = fixture_opts(Opts { trade_is_goodbye_topic: true, no_repair: true, ..Opts::default() });
+    let line = f.data.infos.get_mut(&FormId(I_TRADE)).unwrap();
+    std::mem::swap(&mut line.begin, &mut line.end);
+    check_guest_goodbye_trade(&f);
+}
+
+fn check_guest_goodbye_trade(f: &Fixture) {
+    let (mut host, stand_in) = host_with_guest(f, 100.0);
+    let next_guest = host.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [120.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    let mut guest = talking(f, &mut host, stand_in);
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_TRADE)).expect("the trade is offered");
+    guest.choose(at).unwrap();
+    assert!(guest.party.out.is_empty(), "nothing is asked of the host: {:?}", guest.party.out);
+    let mark = guest.events.len();
+    for _ in 0..8 {
+        if guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            guest.skip_response();
+        }
+    }
+    assert!(guest.events[mark..].iter().any(|e| matches!(e.kind, EventKind::MenuOpened { menu } if menu == menus::BARTER)), "the barter opens here");
+    assert!(guest.dialogue.is_none(), "the Goodbye line ended the talk");
+    assert_eq!(guest.party.out, vec![Request::Leave], "the guest sends exactly one Leave and no Pick");
+    assert_eq!(guest.menu, Some(menus::BARTER), "the menu stays open after the talk");
+    assert!(host.events.iter().all(|e| !matches!(e.kind, EventKind::MenuOpened { menu } if menu == menus::BARTER)), "the host never opened barter");
+
+    let open_for_next = |host: &mut Game| host.party_open(2, Some(next_guest), &items(&[]), clerk());
+    assert_eq!(open_for_next(&mut host).then, Then::Refused(Refusal::Busy));
+    for request in std::mem::take(&mut guest.party.out) {
+        assert_eq!(request, Request::Leave);
+        assert!(host.party_leave(1));
+    }
+    assert!(matches!(open_for_next(&mut host).then, Then::Choices { .. }));
+    assert_eq!(guest.menu, Some(menus::BARTER));
+}
+
+/// #8918: a story greeting the host gives a guest beside the NPC while the host stands
+/// elsewhere. Its quest condition reads the host's quest (the shared story); its condition on
+/// the player's place reads the guest, the player of that talk, so the guest is greeted
+/// though the host is in another cell. The host's own talk still reads the host's place.
+#[test]
+fn a_guest_beside_the_npc_gets_its_story_greeting_while_the_host_is_away() {
+    let f = fixture_opts(Opts { hello_story: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(0x201));
+    assert!(host.set_stage(FormId(QC), 10));
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.lines.first().map(|l| l.1), Some(FormId(I_HELLO)), "greeted: {r:?}");
+    host.party_leave(1);
+    assert_eq!(host.party.acting_at, None, "the guest's place is the player's only for its request");
+    assert_eq!(host.select_line(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING)), None, "the host is not in the clerk's cell: its own talk is not greeted so");
+    let why = host.why_nothing_to_say(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING));
+    assert!(why.contains(&hello_id()) && why.contains("GetInSameCell") && !why.contains("GetStage"), "{why}");
+}
+
+/// #8918: the quest side of the same greeting is the host's: before its stage, a guest beside
+/// the NPC has nothing to say from it, and the refusal names the condition that held it back.
+#[test]
+fn a_story_greeting_waits_for_the_hosts_quest_and_says_which_condition_held_it() {
+    let f = fixture_opts(Opts { hello_story: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.then, Then::Refused(Refusal::NothingToSay), "{r:?}");
+    let why = host.why_nothing_to_say(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING));
+    assert!(why.starts_with("1 line(s) of") && why.contains(&hello_id()) && why.contains("GetStage"), "{why}");
+    assert!(host.set_stage(FormId(QC), 10));
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.lines.first().map(|l| l.1), Some(FormId(I_HELLO)), "at stage 10: {r:?}");
+}
+
+/// The greeting's FormID as the refusal's log line writes it.
+fn hello_id() -> String {
+    FormId(I_HELLO).to_string()
+}
+
+/// One frame of the player standing in `trigger`: its OnTrigger block runs unless the
+/// trigger waits for a conversation, as nvf-play's `script_trigger::update` does. Returns
+/// whether it took the player's movement.
+fn stands_in(g: &mut Game, trigger: u32) -> bool {
+    g.player.clear_all_control_locks();
+    if !g.trigger_waits_for_talk(FormId(trigger)) {
+        g.ref_event(FormId(trigger), fnv_game::game::event::ON_TRIGGER, Some(fnv_script::vm::Value::Ref(FormId::PLAYER_REF.0)), Some(FormId::PLAYER_REF));
+    }
+    g.controls_locked()[0]
+}
+
+/// #6807, a co-op host in Camp McCarran: the trigger that holds the player until the clerk's
+/// greeting took the controls again behind the open conversation, whose lines had already
+/// given them back, and nothing gave them back after it. While this player talks no trigger
+/// takes its frame's run, as in single player, where the game stands still behind the talk.
+#[test]
+fn a_trigger_does_not_take_the_controls_again_behind_the_players_own_talk() {
+    let f = fixture_opts(Opts { boxes: true, ..Opts::default() });
+    let mut g = game(&f, false);
+    assert!(stands_in(&mut g, BOX_REF) && stands_in(&mut g, OTHER_REF), "outside a conversation both hold the player");
+    g.coop_game = true;
+    g.world_runs_in_menu = true;
+    assert!(stands_in(&mut g, BOX_REF) && stands_in(&mut g, OTHER_REF), "a co-op game changes nothing outside a conversation");
+    g.start_dialogue(clerk(), None).unwrap();
+    assert!(!stands_in(&mut g, BOX_REF) && !stands_in(&mut g, OTHER_REF), "the conversation is open");
+    assert!(g.end_dialogue());
+    assert!(stands_in(&mut g, BOX_REF) && stands_in(&mut g, OTHER_REF), "it is over: the scripts run again");
+}
+
+/// The same trigger with a guest in the conversation and the host's own player in the box:
+/// only the trigger whose script names the guest's speaker waits; every other one runs.
+#[test]
+fn only_a_trigger_that_names_the_speaker_waits_for_a_guests_talk() {
+    let f = fixture_opts(Opts { boxes: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 50.0);
+    host.coop_game = true;
+    host.world_runs_in_menu = true;
+    assert!(stands_in(&mut host, BOX_REF));
+    choices(&open(&mut host, guest, &[]));
+    assert!(!stands_in(&mut host, BOX_REF), "the clerk talks to the guest");
+    assert!(stands_in(&mut host, OTHER_REF), "a trigger that does not ask about the clerk goes on");
+    assert!(host.party_leave(1));
+    assert!(stands_in(&mut host, BOX_REF), "the guest's talk is over");
+    // Another player's talk heard over the wire (no Party mode) counts the same.
+    host.coop_talking.insert(clerk());
+    assert!(!stands_in(&mut host, BOX_REF) && stands_in(&mut host, OTHER_REF));
 }

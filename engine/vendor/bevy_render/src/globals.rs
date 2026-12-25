@@ -7,10 +7,10 @@ use crate::{
 use bevy_app::{App, Plugin};
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
-use bevy_math::Vec4;
 use bevy_reflect::prelude::*;
 use bevy_shader::load_shader_library;
 use bevy_time::Time;
+use bevy_math::{UVec4, Vec4};
 
 pub struct GlobalsPlugin;
 
@@ -37,7 +37,13 @@ fn extract_frame_count(mut commands: Commands, frame_count: Extract<Res<FrameCou
     commands.insert_resource(**frame_count);
 }
 
-fn extract_time(mut commands: Commands, time: Extract<Res<Time>>) {
+fn extract_time(mut commands: Commands, time: Extract<Res<Time>>, weather: Extract<Option<Res<SurfaceWeather>>>, field: Extract<Option<Res<SurfaceField>>>) {
+    if let Some(active) = field.as_deref().filter(|f| f.params.w > 0.) {
+        commands.insert_resource(*active);
+    } else {
+        commands.remove_resource::<SurfaceField>();
+    }
+    commands.insert_resource(weather.as_deref().copied().unwrap_or_default());
     commands.insert_resource(**time);
 }
 
@@ -110,7 +116,7 @@ pub struct NvfWind {
 }
 
 /// Contains global values useful when writing shaders.
-/// Currently only contains values related to time.
+/// NVForever uses the fourth word for per-frame surface weather.
 #[derive(Default, Clone, Resource, ExtractResource, Reflect, ShaderType)]
 #[reflect(Resource, Default, Clone)]
 #[extract_app(RenderApp)]
@@ -123,7 +129,10 @@ pub struct GlobalsUniform {
     /// Frame count since the start of the app.
     /// It wraps to zero when it reaches `u32::MAX`.
     frame_count: u32,
-    /// NVForever: [`NvfWind`]'s fields, on the next 16 bytes.
+    surface_weather: u32,
+    /// NVForever: [`NvfWind`]'s fields, on the 16 bytes after the four words. They and the two
+    /// groups below sit before the weather grid, so a frame with no grid writes the head of the
+    /// buffer alone ([`NVF_HEAD_WORDS`]) and a shader that leaves the grid out still finds them.
     nvf_wind: Vec4,
     nvf_previous_wind: Vec4,
     nvf_drift: Vec4,
@@ -134,10 +143,32 @@ pub struct GlobalsUniform {
     /// NVForever: [`NvfActorWet`]'s fields.
     nvf_actor_info: Vec4,
     nvf_actor: [Vec4; NVF_ACTOR_PAIRS],
-    /// WebGL2 structs must be 16 byte aligned.
-    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    _webgl2_padding: f32,
+    weather_params: Vec4,
+    weather_grid: Vec4,
+    weather_cells: [[UVec4; 16]; 16],
+    weather_impulses: [Vec4; 8],
+    weather_radii: [Vec4; 2],
 }
+
+/// [design] Wetness and rainfall packed as two UNORM16 values. Zero for dry views.
+#[derive(Resource, Clone, Copy, Default)]
+pub struct SurfaceWeather(pub u32);
+
+/// [design] A camera-local, world-anchored window. Rows of 16 have the same
+/// uniform layout as 256 consecutive vec4<u32>s. All-zero disables the field.
+#[derive(Resource, Clone, Copy, Default)]
+pub struct SurfaceField {
+    pub params: Vec4,
+    pub grid: Vec4,
+    pub cells: [[UVec4; 16]; 16],
+    pub impulses: [Vec4; 8],
+    pub radii: [Vec4; 2],
+}
+
+/// NVForever: the words at the head of the uniform that a frame with no weather grid writes: the
+/// four upstream words, then the wind's four vectors, the gear's two, the actors' one and their
+/// [`NVF_ACTOR_PAIRS`].
+const NVF_HEAD_WORDS: usize = 4 + 4 * (7 + NVF_ACTOR_PAIRS);
 
 /// The buffer containing the [`GlobalsUniform`]
 #[derive(Resource, Default)]
@@ -154,11 +185,14 @@ fn prepare_globals_buffer(
     wind: Res<NvfWind>,
     gear: Res<NvfGear>,
     actors: Res<NvfActorWet>,
+    weather: Res<SurfaceWeather>,
+    field: Option<Res<SurfaceField>>,
 ) {
     let buffer = globals_buffer.buffer.get_mut();
     buffer.time = time.elapsed_secs_wrapped();
     buffer.delta_time = time.delta_secs();
     buffer.frame_count = frame_count.0;
+    buffer.surface_weather = weather.0;
     buffer.nvf_wind = wind.wind;
     buffer.nvf_previous_wind = wind.previous_wind;
     buffer.nvf_drift = wind.drift;
@@ -172,6 +206,30 @@ fn prepare_globals_buffer(
         buffer.nvf_actor_info = actors.info;
         buffer.nvf_actor = actors.slots;
     }
+    // [design] On frames with no weather grid only the head changes: the original four words and
+    // NVForever's wind, gear and actor vectors behind them. Allocate once through encase, and
+    // clear the full tail once after deactivation.
+    if field.is_none() && buffer.weather_params.w == 0. {
+        let mut head = [0u32; NVF_HEAD_WORDS];
+        head[..4].copy_from_slice(&[buffer.time.to_bits(), buffer.delta_time.to_bits(), buffer.frame_count, buffer.surface_weather]);
+        let vectors = [buffer.nvf_wind, buffer.nvf_previous_wind, buffer.nvf_drift, buffer.nvf_weather, buffer.nvf_gear, buffer.nvf_gear_clock, buffer.nvf_actor_info];
+        for (words, vector) in head[4..].chunks_exact_mut(4).zip(vectors.iter().chain(buffer.nvf_actor.iter())) {
+            for (word, value) in words.iter_mut().zip(vector.to_array()) {
+                *word = value.to_bits();
+            }
+        }
+        if let Some(gpu) = globals_buffer.buffer.buffer() {
+            render_queue.write_buffer(gpu, 0, bytemuck::cast_slice(&head));
+            return;
+        }
+    }
+    let buffer = globals_buffer.buffer.get_mut();
+    let field = field.as_deref().copied().unwrap_or_default();
+    buffer.weather_params = field.params;
+    buffer.weather_grid = field.grid;
+    buffer.weather_cells = field.cells;
+    buffer.weather_impulses = field.impulses;
+    buffer.weather_radii = field.radii;
 
     globals_buffer
         .buffer

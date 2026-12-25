@@ -50,12 +50,15 @@ owner's machine (2026-12-04) a `cargo clippy -p fnv-phys -p fnv-combat` into an 
 `target/` took 4.8 s from the store instead of 60 s.
 
 The checks, the commands CI runs in its order (`python tools/smoke plan` lists the ones your
-changed files call for; the cargo deny ones need `cargo install cargo-deny`):
+changed files call for; the cargo deny ones need `cargo install cargo-deny`). On a pull
+request CI runs the cargo test and clippy ones once it is marked ready; a draft gets the
+Python suites and cargo deny only (#9641):
 
 ```bash
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p gilrs --lib)
 (cd engine && cargo test --release --locked -p nvforever --lib)
 (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
@@ -110,7 +113,7 @@ kept equal to `fnv_install::Config::to_ini` by a test). The game reads and write
 player's. Every way a smoke launch still differs from a player's start, and why, is listed in
 `DIFFERENCES` in `tools/smoke/smoke/player.py`.
 
-The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
+The checks every change runs before it is pushed are in [AGENTS.md](../AGENTS.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
 and [adr/](adr/).
 
@@ -324,6 +327,10 @@ crates/
   fnv-game      game rules: script instances, quests, conditions, events, functions, runner,
                 dialogue, detection, combat rules, crime and karma, aid, lockpicking,
                 hacking, followers
+  fnv-extender  the script extender functions (`nvse*`), over fnv-game: make games with its
+                `new_game` and `restore`, which install them. Its unit tests are built and
+                run with fnv-game's (`cargo test -p fnv-game --lib nvse_jip2`), its
+                integration tests are in crates/fnv-game/tests
   fnv-ai        AI packages carried out: destinations, navmesh travel, sandboxing, alert states
   fnv-nav       navmeshes: nav graph of a load order, paths, path following
   fnv-combat    weapons, ammo, projectiles, explosions, body parts, damage rules

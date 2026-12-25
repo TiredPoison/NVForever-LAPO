@@ -37,7 +37,7 @@ pub mod capture;
 pub(crate) mod device;
 pub mod resolver;
 pub mod pointer;
-pub use device::{ActionButtons, LiveKeys, PageKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
+pub use device::{ActionButtons, LiveKeys, PageKeys, TakingKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
 
 /// A controller input a control can be bound to: a button, or the left stick pushed one
 /// way (the movement controls).
@@ -902,10 +902,32 @@ pub fn set_hint_marked(
     glyphs: &PadGlyphs,
     mark: impl Bundle + Clone,
 ) -> f32 {
+    set_hint_marked_contrast(p, face, hint, x, base, color, glyphs, mark, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_hint_marked_contrast(
+    p: &mut ChildSpawnerCommands,
+    face: &crate::interface::Face,
+    hint: &str,
+    x: f32,
+    base: f32,
+    color: Color,
+    glyphs: &PadGlyphs,
+    mark: impl Bundle + Clone,
+    fallback_halo: bool,
+) -> f32 {
+    let paint = |p: &mut ChildSpawnerCommands, line: &fnv_font::Line, x: f32| {
+        if fallback_halo {
+            crate::interface::set_marked_with_fallback_halo(p, face, line, x, base, color, mark.clone());
+        } else {
+            crate::interface::set_marked(p, face, line, x, base, color, mark.clone());
+        }
+    };
     let line = |s: &str| face.font.lines(s, None).into_iter().next().unwrap_or_default();
     let (glyph, before, after) = hint_parts(hint);
     let before = line(before);
-    crate::interface::set_marked(p, face, &before, x, base, color, mark.clone());
+    paint(p, &before, x);
     let mut width = before.width;
     if let Some(g) = glyph {
         width += HINT_GLYPH_GAP;
@@ -918,13 +940,13 @@ pub fn set_hint_marked(
             None => {
                 // The picture is not loaded yet: write the name as text.
                 let name = line(g.name());
-                crate::interface::set_marked(p, face, &name, x + width, base, color, mark.clone());
+                paint(p, &name, x + width);
                 width += name.width;
             }
         }
     }
     let after = line(after);
-    crate::interface::set_marked(p, face, &after, x + width, base, color, mark.clone());
+    paint(p, &after, x + width);
     width + after.width
 }
 
@@ -1041,12 +1063,27 @@ pub(crate) fn update_stick_buttons(pads: Query<&Gamepad>, mut s: ResMut<StickBut
 #[derive(Resource, Debug, Default)]
 pub struct MenuKeys {
     held: Vec<KeyCode>,
+    /// This frame's Esc is a controller's B (its back button in a menu), not Start.
+    back: bool,
 }
 
 impl MenuKeys {
     /// Whether a controller's button or stick holds `k` down now.
     pub fn holds(&self, k: KeyCode) -> bool {
         self.held.contains(&k)
+    }
+
+    /// Whether this frame's Esc was pressed by a controller's B rather than Start (or the
+    /// keyboard): in the Pip-Boy B puts it away and Start opens the pause menu over it
+    /// (`crate::pipboy::esc_pauses`, #8986) [design].
+    pub fn esc_is_back(&self) -> bool {
+        self.back
+    }
+
+    /// Menu keys whose Esc is (or is not) a controller's B, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_back(back: bool) -> MenuKeys {
+        MenuKeys { held: Vec::new(), back }
     }
 }
 
@@ -1269,6 +1306,33 @@ pub fn menu_buttons(at: MenuAt) -> &'static [(GamepadButton, KeyCode)] {
     }
 }
 
+/// Where the menus are when one is open ([`menu_keys`]'s "in a menu": not playing, or the
+/// pause menu up), the game's top menu being `top`; `None` while playing.
+pub(crate) fn menu_open_at(state: Option<&State<crate::PlayState>>, paused: Option<&crate::pause::Paused>, top: Option<u16>, pages: &MenuPages) -> Option<MenuAt> {
+    let paused = paused.is_some_and(|p| p.0);
+    if paused {
+        Some(PAUSE_AT)
+    } else if state.is_some_and(|s| *s.get() != crate::PlayState::Playing) {
+        Some(pages.at(top))
+    } else {
+        None
+    }
+}
+
+/// The controller buttons an open menu takes for its keys ([`menu_keys`]: its own
+/// buttons, the shared D-pad, A, B, bumpers and triggers, and Start), and of those the
+/// ones that are the menu's own ([`menu_buttons_with`]; none for NVForever's pause menu,
+/// whose Mods page leaves the triggers to the mods' menus), for what scripts see of them
+/// (`crate::script_input`): a button the menu takes holds no game control there, and one
+/// the menu has for its own (the Pip-Boy's LT and RT, its pages) reads as up to the
+/// controller functions too [hypothesis, #9216; docs/spec-notes/ext-input.md §3b].
+pub(crate) fn menu_taken_buttons(at: MenuAt, wasd: bool) -> (Vec<GamepadButton>, Vec<GamepadButton>) {
+    let own: Vec<GamepadButton> = if at == PAUSE_AT { Vec::new() } else { menu_buttons_with(at, wasd).iter().map(|(b, _)| *b).collect() };
+    let mut taken: Vec<GamepadButton> = menu_buttons_with(at, wasd).iter().chain(ALWAYS.iter()).chain(IN_MENUS.iter()).map(|(b, _)| *b).collect();
+    taken.dedup();
+    (taken, own)
+}
+
 /// Press and release the keys the controller's buttons stand for, after the input
 /// systems have read the keyboard (so a menu sees a just-pressed key this frame). A key
 /// goes down only as its button does (a button still held from before, as after binding
@@ -1286,10 +1350,12 @@ pub(crate) fn menu_keys(
 ) {
     let waiting = listening.is_some_and(|l| l.0.is_some());
     let on = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller) && !waiting;
-    let in_menu = state.is_some_and(|s| *s.get() != crate::PlayState::Playing) || paused.as_ref().is_some_and(|p| p.0);
+    let top = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.top_menu());
+    let open = menu_open_at(state.as_deref(), paused.as_deref(), top, &pages);
+    let in_menu = open.is_some();
     let mut want: Vec<KeyCode> = Vec::new();
     if on {
-        let at = if paused.as_ref().is_some_and(|p| p.0) { PAUSE_AT } else { pages.at(script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.top_menu())) };
+        let at = open.unwrap_or_else(|| pages.at(top));
         // [design, #2312] Consume the opening edge as well as every modal frame.
         // The raw pad reader owns A/B and directions; no page/list action may leak.
         let panel = in_menu && at.code == Some(fnv_game::game::menus::INVENTORY) && at.tab != HELP_PAGE
@@ -1310,6 +1376,13 @@ pub(crate) fn menu_keys(
             }
         }
     }
+    // B's Esc, not Start's: a new press of Esc with B pressed this frame and Start not.
+    let back = on
+        && want.contains(&KeyCode::Escape)
+        && !mk.held.contains(&KeyCode::Escape)
+        && pads.iter().any(|g| g.just_pressed(GamepadButton::East))
+        && !pads.iter().any(|g| g.just_pressed(GamepadButton::Start));
+    mk.back = back;
     for k in mk.held.clone() {
         if !want.contains(&k) && !switching.as_ref().is_some_and(|s| s.physical_key_pressed(k)) {
             keys.release(k);

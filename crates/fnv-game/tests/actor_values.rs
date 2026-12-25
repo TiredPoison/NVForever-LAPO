@@ -1,6 +1,9 @@
 //! Actor values from records and formulas, and their pools, on a synthetic plugin (no
 //! game data). docs/spec-notes/actor-values.md.
 
+#[path = "actor_values/natural8400.rs"]
+mod natural8400;
+
 use crate::common;
 
 use common::*;
@@ -150,7 +153,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }

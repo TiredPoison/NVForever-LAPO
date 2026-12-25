@@ -74,6 +74,86 @@ fn the_nif_main_pass_with_the_def_reads_the_slots_visibility_and_distances() {
 }
 
 #[test]
+fn wet_ground_is_available_outside_faithful_bounce() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for shader in [NIF, "nvforever/terrain.wesl"] {
+        for (defs, wet) in [
+            (&[][..], false),
+            (&["NVF_SURFACE_WEATHER"][..], true),
+            (&["NVF_RTGI_VOLUME"][..], false),
+            (&["NVF_RTGI_VOLUME", "NVF_SURFACE_WEATHER"][..], true),
+        ] {
+            let compiled = compiler.compile(shader, defs);
+            assert_eq!(compiled.wgsl.contains("surface_weather"), wet, "{shader} {defs:?}");
+            for symbol in ["wet_ground", "weather_cell", "impulse_slope", "weather_impulses"] {
+                assert_eq!(compiled.wgsl.contains(symbol), wet, "{shader} {defs:?}: {symbol}");
+            }
+        }
+    }
+}
+
+#[test]
+fn weather_height_reads_survive_discard_and_bindless_specialization() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for uvs in [false, true] {
+        for bindless in [false, true] {
+            for discard in [false, true] {
+                let mut defs = vec!["NVF_SURFACE_WEATHER"];
+                if bindless {
+                    defs.push("BINDLESS");
+                }
+                if discard {
+                    defs.push("MAY_DISCARD");
+                }
+                let mesh = compiler.compile_with_uvs(NIF, &defs, uvs);
+                let height = mesh.module.functions.iter().find(|(_, f)| {
+                    f.name.as_deref().is_some_and(|name| name.contains("height_texel"))
+                });
+                assert_eq!(height.is_some(), uvs, "{defs:?}");
+                assert!(mesh.wgsl.contains("wet_ground"));
+                if let Some((_, function)) = height {
+                    assert!(function.expressions.iter().any(|(_, expression)| matches!(
+                        expression,
+                        naga::Expression::ImageSample { level: naga::SampleLevel::Gradient { .. }, .. }
+                    )), "{defs:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn weather_uses_existing_height_readers_and_separates_clothing() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    let mesh = compiler.compile(NIF, &["NVF_SURFACE_WEATHER"]);
+    assert!(mesh.wgsl.contains("height_texel"));
+    assert!(mesh.wgsl.contains("wet_clothing"));
+
+    let clothing = compiler.compile(NIF, &["NVF_SURFACE_WEATHER", "SKINNED"]);
+    assert!(clothing.wgsl.contains("wet_clothing"));
+    assert!(!clothing.wgsl.contains("wet_ground"));
+
+    let fallback = compiler.compile("nvforever/terrain.wesl", &["NVF_SURFACE_WEATHER", "TERRAIN_HEIGHT_BLEND"]);
+    assert!(fallback.wgsl.contains("weather_colour_depth"));
+    assert!(fallback.wgsl.contains("terrain_height"));
+    assert!(!fallback.wgsl.contains("parallax_depth_at_taps"));
+    let mut physical = Compiler::with_physical_pbr();
+    for extra in [
+        &[][..],
+        &["TERRAIN_ANTI_TILING", "TERRAIN_HEIGHT_BLEND"][..],
+        &["TERRAIN_ANTI_TILING", "NVF_PHYSICAL_PBR"][..],
+    ] {
+        let mut defs = vec!["NVF_SURFACE_WEATHER", "TERRAIN_PARALLAX"];
+        defs.extend_from_slice(extra);
+        let lighting = if extra.contains(&"NVF_PHYSICAL_PBR") { &mut physical } else { &mut compiler };
+        let terrain = lighting.compile("nvforever/terrain.wesl", &defs);
+        assert!(terrain.wgsl.contains("parallax_depth_at_taps"), "{defs:?}");
+        assert!(terrain.wgsl.contains("weather_cell"), "{defs:?}");
+        assert!(!terrain.wgsl.contains("wet_clothing"), "{defs:?}");
+    }
+}
+
+#[test]
 fn contact_reads_the_room_only_in_the_opt_in_bounce_variant() {
     let mut compiler = Compiler::with_rt_shadows_hook();
     let faithful = compiler.compile(NIF, &["NVF_RT_SHADOWS", "NVF_RTGI_VOLUME"]);
@@ -226,16 +306,20 @@ fn faithful_keeps_its_composed_text() {
     // `pbr_fragment.wesl` (`parallax_camera_relative_position`, the derivatives no longer taken of `in.world_position`),
     // and for #8340, whose finite upper bound on `face2` in `rtgi_volume.wesl` `nvf_rtgi_side` guards against overflowed derivative cross products,
     // and for #8437, where a shader with the ray-traced lighting compiled in (every set here has NVF_RTGI_VOLUME) no longer calls #8261's rebuild:
-    // its Jacobian takes the derivatives of `in.world_position` again),
+    // its Jacobian takes the derivatives of `in.world_position` again,
+    // and for #8385, whose `soft_fade` in `nif_material.wesl` takes the surface's `soft` vector and the instance: these sets have no
+    // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
+    // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
+    // constants (the soft-fade variant is compiled
+    // by `blended_discard.rs`),
     // and for the shared wind's four fields in vendored `globals.wesl` (with that file as it was, the pins before these hold),
-    // and for the first-person gear's two fields beside them (the same: with that file as it was, the pins before hold),
-    // with the four sets of definitions
+    // and for the first-person gear's two fields and the actors' wetness table beside them (the same)), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x7960_ff0a_b707_1077u64), (true, false, 0xd44a_6926_b705_1947),
-        (false, true, 0x8f45_c4a0_5544_986f), (true, true, 0x8a27_9ade_1b5d_c243),
+        (false, false, 0x9c6e_9ec6_d6bb_11e4u64), (true, false, 0x09fe_ed55_f496_5324),
+        (false, true, 0x0601_6ff0_f438_945c), (true, true, 0xffc7_bfb9_46f8_49d0),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

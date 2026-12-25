@@ -40,6 +40,9 @@ pub struct Compiler {
     physical_pbr: bool,
     /// Subsurface scattering's hook (`NVF_LIGHTS_SSS`).
     sss: bool,
+    /// Sources registered in place of a production file's (by its registered name), for a test
+    /// that proves a composition never reads that file.
+    overrides: HashMap<String, String>,
 }
 
 // The builders below are named for the hooks lights.rs once patched in one by one. The hooks
@@ -56,6 +59,12 @@ impl Compiler {
     /// The display-value run with nvf_assets' shaders (the NIF material) registered.
     pub fn with_ambient_occlusion_hook() -> Self {
         Self::build(&[], true, false, false, false)
+    }
+
+    /// As [`Self::with_ambient_occlusion_hook`] (Display lighting), with `source` registered in
+    /// place of the production file `name` (e.g. `nvforever/physical_aerial.wesl`).
+    pub fn with_ambient_occlusion_hook_and_source(name: &str, source: &str) -> Self {
+        Self::build_with_overrides(&[], true, false, false, false, false, &[(name, source)])
     }
 
     /// As [`Self::with_ambient_occlusion_hook`] (the reflection gate is in every display-value
@@ -128,6 +137,19 @@ impl Compiler {
         rt_shadows_hook: bool,
         sss: bool,
     ) -> Self {
+        Self::build_with_overrides(remove_invariance, all_assets, reflection_gate, physical_pbr, rt_shadows_hook, sss, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_overrides(
+        remove_invariance: &[&str],
+        all_assets: bool,
+        reflection_gate: bool,
+        physical_pbr: bool,
+        rt_shadows_hook: bool,
+        sss: bool,
+        overrides: &[(&str, &str)],
+    ) -> Self {
         let mut compiler = Self {
             cache: ShaderCache::new((), |_, source, _| {
                 let ShaderCacheSource::Wgsl(wgsl) = source else {
@@ -137,12 +159,17 @@ impl Compiler {
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
                 // A shader that enables ray queries (nvforever's RT effects) is validated as on
                 // a device that has them as well: the defaults (cube arrays among them, which
-                // the NIF point shadows use) with RAY_QUERY added; every other with the defaults.
-                let capabilities = if wgsl.contains("enable wgpu_ray_query") {
+                // the NIF point shadows use) with RAY_QUERY added. Bindless devices also
+                // support non-uniform texture and sampler indexing.
+                let mut capabilities = if wgsl.contains("enable wgpu_ray_query") {
                     naga::valid::Capabilities::default() | naga::valid::Capabilities::RAY_QUERY
                 } else {
                     naga::valid::Capabilities::default()
                 };
+                if wgsl.contains("binding_array<") || wgsl.contains("enable wgpu_binding_array") {
+                    capabilities |= naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+                }
                 let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
                     .validate(&module)
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
@@ -154,6 +181,7 @@ impl Compiler {
             rt_shadows_hook,
             physical_pbr,
             sss,
+            overrides: overrides.iter().map(|(name, source)| ((*name).to_owned(), (*source).to_owned())).collect(),
         };
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut packages = vec![
@@ -174,6 +202,9 @@ impl Compiler {
         if !all_assets {
             let path = engine.join("nvf-assets/src/tone_input.wesl");
             compiler.register("nvf_assets/tone_input.wesl", fs::read_to_string(path).expect("tone_input.wesl"));
+        }
+        for name in compiler.overrides.keys() {
+            assert!(compiler.shaders.contains_key(name), "{name}: no such production file to replace");
         }
         compiler
     }
@@ -205,6 +236,9 @@ impl Compiler {
                     .replace('\\', "/");
                 let name = format!("{package}/{relative}");
                 let mut source = fs::read_to_string(&path).expect("production WESL source");
+                if let Some(replaced) = self.overrides.get(&name) {
+                    source = replaced.clone();
+                }
                 // LightsPlugin patches pbr_lighting for either look (lights.rs `patch_attenuation`):
                 // the display sum's pbr_functions calls into it (`nvf_flashlight_near`, #5647).
                 if name == "bevy_pbr/render/pbr_lighting.wesl" {
@@ -263,6 +297,10 @@ impl Compiler {
     }
 
     pub fn compile(&mut self, name: &str, extra: &[&'static str]) -> Arc<Compiled> {
+        self.compile_with_uvs(name, extra, true)
+    }
+
+    pub fn compile_with_uvs(&mut self, name: &str, extra: &[&'static str], uvs: bool) -> Arc<Compiled> {
         // Representative storage-buffer mesh view; constants are the renderer's
         // specialization inputs, not substitute shader declarations.
         let prepass =
@@ -281,6 +319,7 @@ impl Compiler {
             "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6",
         ]
         .into_iter()
+        .filter(|name| uvs || !name.starts_with("VERTEX_UVS"))
         .map(Into::into)
         .collect();
         if prepass && !extra.contains(&"PREPASS_PIPELINE") {

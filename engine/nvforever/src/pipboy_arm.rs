@@ -630,6 +630,7 @@ pub(crate) fn show_screen(
     mut materials: ResMut<Assets<NifMaterial>>,
     mut swapped: Local<Swapped>,
     worn: Option<ResMut<MenusWorn>>,
+    (fx, bridge): (Option<Res<crate::codemod_render_fx::CodemodRenderFxState>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>),
     (projected, claim): (Option<Res<crate::ui_project::BoundSurfaces>>, Option<Res<ModelScreenClaim>>),
 ) {
     let Some(screen) = screen else { return };
@@ -648,11 +649,34 @@ pub(crate) fn show_screen(
         })
     };
     // [design: this file] Compare Copied.source after resolving any Stealth Boy copy.
-    if wear_materials((screen.on_model, eligible, projected.as_deref()), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
+    // [design] Only replace the claimed device texture. The menu camera and input
+    // keep running, so unbinding immediately reveals the current page.
+    let image = fx.as_deref().zip(bridge.as_deref())
+        .filter(|_| screen.on_model && pip.warming.is_none())
+        .and_then(|(fx, bridge)| fx.pipboy_image(bridge))
+        .unwrap_or(&screen.image);
+    if wear_materials((screen.on_model, eligible, projected.as_deref()), pip.warming.is_none(), image, &mut parts, &mut field, &mut materials, &mut swapped) {
         pip.invalidate_warm();
     }
+    // The menu canvas uses a padded texture. An app owns the entire image.
+    // Fit the stock screen UV bounds from the module notes to [0, 1] and
+    // preserve the camera's color grading on a private material copy.
+    if image != &screen.image {
+        if let Some(copy) = swapped.menus.as_ref().filter(|c| c.image.as_ref() == Some(image)) {
+            if materials.get(&copy.worn).is_some_and(|m| m.extension.pipboy_screen) {
+                if let Some(mut material) = materials.get_mut(&copy.worn) {
+                    let scale = Vec2::new(0.763, 0.760).recip();
+                    material.base.uv_transform = bevy::math::Affine2::from_scale_angle_translation(
+                        scale, 0.0, Vec2::new(0.010, -0.002) * scale,
+                    );
+                    material.base.base_color = Color::WHITE;
+                    material.extension.pipboy_screen = false;
+                }
+            }
+        }
+    }
     if let Some(mut worn) = worn {
-        let now = swapped.menus.as_ref().filter(|_| swapped.screen.is_some()).map(|c| c.worn.clone());
+        let now = swapped.menus.as_ref().filter(|_| image == &screen.image && swapped.screen.is_some()).map(|c| c.worn.clone());
         if worn.0 != now {
             worn.0 = now;
         }
@@ -780,6 +804,26 @@ pub(crate) fn show_screen(
 /// CPU: the drawn mesh lives on the GPU only, and Bevy's mesh ray casts do not skin.
 #[derive(Component, Clone)]
 pub struct PartMesh(pub Arc<Mesh>);
+
+/// The model a Pip-Boy part's shape is of, for the log ([`model_from`]).
+#[derive(Component, Clone)]
+pub struct PartModel(pub Arc<str>);
+
+/// `model` and what provides it: a replacement mostly has the game's own path, so the path
+/// alone does not tell one. An archive's name, or for a loose file the name of the folder it
+/// is in (a mod manager's folder of the mod, or `Data`), without where on the disk that is:
+/// the log goes into player reports.
+pub fn model_from(vfs: &fnv_vfs::Vfs, model: &str) -> String {
+    if let Some(file) = vfs.loose_path(model) {
+        let depth = model.split(['\\', '/']).filter(|p| !p.is_empty()).count();
+        let folder = file.ancestors().nth(depth).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        return format!("{model}, a loose file in {}", folder.as_deref().unwrap_or("the data folder"));
+    }
+    match vfs.source_of(model) {
+        Some(archive) => format!("{model} from {archive}"),
+        None => model.to_string(),
+    }
+}
 
 /// A shape posed in the world: its triangles' corners and texture coordinates.
 pub struct Posed {
@@ -1093,7 +1137,7 @@ fn face_eye(
 
 #[allow(clippy::too_many_arguments)]
 fn follow_pointer(
-    pip: Res<PipBoy>,
+    (pip, app): (Res<PipBoy>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>),
     glance: Option<Res<nvf_play::pipboy::glance::Glance>>,
     screen: Option<ResMut<PipBoyScreen>>,
     cams: Query<(Entity, &Camera, &GlobalTransform, &bevy::camera::RenderTarget), With<PlayerCamera>>,
@@ -1130,6 +1174,9 @@ fn follow_pointer(
         return;
     }
     screen.pointer = None;
+    if !pip.live && app.is_some_and(|b| b.captured_owner(true).is_some()) {
+        return;
+    }
     // The glance's screen takes the pointer as the full Pip-Boy's does.
     if !pip.open() && !glance.as_deref().is_some_and(|g| g.open()) {
         return;
@@ -1315,6 +1362,18 @@ pub(crate) mod tests {
 
     /// A rebuilt arm (clothes put on from ITEMS > Apparel while the glance is up, or any model swap) gives the screen
     /// a new entity: it is not measured for `FaceSettle::FRAMES` posed frames, so the turn found so far holds.
+    #[test]
+    fn a_parts_model_is_named_with_the_mod_folder_it_is_in_and_no_more() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("Some Pip-Boy");
+        std::fs::create_dir_all(folder.join("Meshes").join("pipboy3000")).unwrap();
+        std::fs::write(folder.join("Meshes").join("pipboy3000").join("PipBoyArm.nif"), b"x").unwrap();
+        let vfs = fnv_vfs::Vfs::open(&folder, &[]).unwrap();
+        let model = "meshes\\pipboy3000\\pipboyarm.nif";
+        assert_eq!(model_from(&vfs, model), format!("{model}, a loose file in Some Pip-Boy"));
+        assert_eq!(model_from(&vfs, "meshes\\none.nif"), "meshes\\none.nif");
+    }
+
     #[test]
     fn a_rebuilt_arms_screen_is_left_alone_until_posed() {
         let mut world = World::new();

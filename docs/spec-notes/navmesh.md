@@ -277,8 +277,9 @@ the actor jumps or drops over them (actor-jumps.md §3).
   supplies live state to both triangle refusal and approach stops; `fnv_ai::Ai::path_params`
   includes script-opened and untouched default-open locked doors. [hypothesis, #2716]
   Runtime passage also permits an already-open in-place door despite a cached or fresh
-  activation refusal. [design / `fnv_ai::Ai::ask_door`] The activation attempt still runs
-  for crossing events; live state afterward decides whether a refusal cancels movement.
+  activation refusal. [hypothesis, #8298 / `fnv_ai::Ai::ask_door`] A door standing open
+  is not activated by the actor walking through it (doors.md §5.4); a closed one is, and
+  live state after its script decides whether a refusal cancels movement.
   [design, #2716 / `fnv_ai::Ai::ask_door`] A door closed after planning must pass
   its live lock permission check after activation: current inventory key or its own
   ownership, plus configured path permission overrides. Cell ownership does not
@@ -383,7 +384,8 @@ All commands take `<data_dir> <plugins>... --schema <dir>` and print one JSON do
   its ends are outline vertices, doors, `in_place_doors`: the doors that open in place
   standing on it).
 - `fnvtool nav path --from <ref|x,y,z> --to <ref|x,y,z> [--space S] [--clearance R]
-  [--ledges] [--no-doors] [--large] [--open-locked] [--keys K,...] [--open-door D]` → `fnv.nav.path/1`:
+  [--ledges] [--safe-drop H] [--water-cost C] [--max-expanded N] [--no-doors] [--large] [--open-locked] [--keys K,...] [--open-door D]
+  [--obstacle R]` → `fnv.nav.path/1`:
   the resolved ends, params, `door_route` (the doors to go through, with the space each
   leads into and its lock, or an error) and its time, and `path` (length, triangles
   expanded, snap distances, legs: space, polyline points, corridor size, navmeshes

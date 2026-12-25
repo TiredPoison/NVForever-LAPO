@@ -1094,7 +1094,7 @@ fn update(
             } else {
                 let first_attack = ask.mark == 0 && ask.stage == CamStage::Shoot;
                 let names: Vec<String> = shots.iter().map(|s| rt.game.data.name(*s)).collect();
-                let first_def = shots.first().and_then(|s| fnv_game::nvse_jg5::camera_shot(&rt.game, *s));
+                let first_def = shots.first().and_then(|s| fnv_extender::nvse_jg5::camera_shot(&rt.game, *s));
                 let first_fp = first_def.is_some_and(|d| d.has(FIRST_PERSON_CAMERA));
                 let first_has_model = !first_fp
                     && first_def
@@ -1250,7 +1250,7 @@ fn update(
         }
         let next = show.shots.get(show.next).copied().filter(|_| stop.is_none() && !(shows_fly && show.next > 0 && !proj_in_flight));
         // A shot a script changed (SetCameraShot…, `nvse_jg5`) plays as changed.
-        let next = next.and_then(|s| fnv_game::nvse_jg5::camera_shot(&rt.game, s).map(|d| (Some(s), d.clone()))).or_else(|| show.fallback.take().filter(|_| stop.is_none()).map(|d| (None, d)));
+        let next = next.and_then(|s| fnv_extender::nvse_jg5::camera_shot(&rt.game, s).map(|d| (Some(s), d.clone()))).or_else(|| show.fallback.take().filter(|_| stop.is_none()).map(|d| (None, d)));
         match next {
             Some((s, def)) => {
                 show.next += 1;
@@ -1616,7 +1616,10 @@ pub fn hold_input(mut cam: ResMut<KillCam>, mut intent: ResMut<MoveIntent>, mut 
     } else {
         (i.forward, i.right, i.jump) = (0.0, 0.0, false);
     }
-    (c.trigger, c.aiming, c.reload, c.ammo_swap, c.ready_held) = (false, false, false, false, None);
+    // The trigger is held back, not let go: a Use still held when the camera ends fires
+    // (#9034).
+    c.suspend_trigger();
+    (c.aiming, c.reload, c.ammo_swap, c.ready_held) = (false, false, false, None);
     if (i, c) != (*intent, *control) {
         show.held += 1;
     }
@@ -1810,6 +1813,30 @@ mod tests {
         }
         assert_eq!(KillCamSetting::by_name(" every KILL "), Some(KillCamSetting::EveryKill));
         assert_eq!(KillCamSetting::by_name("On"), None);
+    }
+
+    /// #9034: a Use held through a kill camera fires when the camera ends, without a new
+    /// press; while it plays, nothing fires.
+    #[test]
+    fn a_trigger_held_through_a_kill_camera_fires_when_it_ends() {
+        use crate::{bindings::{Bindings, Control, InputDevice}, pad::device::tests::{control_button, playing_app}};
+        for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
+            let (mut app, pad) = playing_app(device);
+            app.world_mut().resource_mut::<Bindings>().automatic_input_switching = false;
+            app.init_resource::<KillCam>().init_resource::<MoveIntent>().add_systems(Update, hold_input.after(crate::control::read_controls));
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+            control_button(&mut app, pad, device, Control::Use, true);
+            app.update();
+            assert!(app.world().resource::<PlayerControl>().trigger, "{device:?}: held, it fires");
+            app.world_mut().resource_mut::<KillCam>().show = Some(Show { kind: Kind::Kill, target: FormId(0x1234), shots: Vec::new(), next: 0, playing: None, real: 0.0, held: 0, angle: None, fallback: None, seen: None, focus: 0.0, moved: TargetMoved::default(), first_attack: false, last_placed: None, projectile: None, last_projectile: None });
+            for _ in 0..3 {
+                app.update();
+                assert!(!app.world().resource::<PlayerControl>().trigger, "{device:?}: the camera holds it");
+            }
+            app.world_mut().resource_mut::<KillCam>().show = None;
+            app.update();
+            assert!(app.world().resource::<PlayerControl>().trigger, "{device:?}: still held, it fires again");
+        }
     }
 
     #[test]
@@ -2064,6 +2091,7 @@ mod tests {
                         dir: [1.0, 0.0, 0.0],
                         scripted: Some(Fate::Sever),
                         roll: None,
+                        dressing: false,
                     });
                 })
                 .in_set(crate::PlaySet::Activation)

@@ -7,6 +7,11 @@ struct Globals {
     /// Frame count since the start of the app.
     /// It wraps to zero when it reaches the maximum value of a u32.
     frame_count: u32,
+    @if(!NVF_SURFACE_WEATHER && SIXTEEN_BYTE_ALIGNMENT)
+    _webgl2_padding: f32,
+    @if(NVF_SURFACE_WEATHER)
+    // NVForever surface wetness and rain, packed as two UNORM16 values.
+    surface_weather: u32,
     // NVForever: the wind (globals.rs NvfWind). Direction and strength now and the frame before,
     // the gusts' displacement (xy now, zw before), and x Advanced weather on, y thunderstorm,
     // z x the frame before.
@@ -25,7 +30,9 @@ struct Globals {
     // even k, zw for an odd one (globals.rs NVF_ACTOR_PAIRS vectors).
     nvf_actor_info: vec4<f32>,
     nvf_actor: array<vec4<f32>, 16>,
-    @if(SIXTEEN_BYTE_ALIGNMENT)
-    // WebGL2 structs must be 16 byte aligned.
-    _webgl2_padding: f32
+    @if(NVF_SURFACE_WEATHER) weather_params: vec4<f32>,
+    @if(NVF_SURFACE_WEATHER) weather_grid: vec4<f32>,
+    @if(NVF_SURFACE_WEATHER) weather_cells: array<vec4<u32>, 256>,
+    @if(NVF_SURFACE_WEATHER) weather_impulses: array<vec4<f32>, 8>,
+    @if(NVF_SURFACE_WEATHER) weather_radii: array<vec4<f32>, 2>
 };

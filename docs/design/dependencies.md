@@ -110,7 +110,8 @@ push to the same branch or pull request cancels the run still in progress. The r
 is public, so runner minutes are free. Since #3143 (2026-11-21) one Windows job,
 `windows-clippy`, lints both workspaces, so the `cfg(windows)` code is compiled and
 checked on every pull request. Since #7904 a second, `windows-play-tests`, runs the
-nvf-play library tests that reach Windows-only code (the rest of the tests on Windows and
+nvf-play library tests that reach Windows-only code, since #9646 on pushes to main and not
+on pull requests (the rest of the tests on Windows and
 all of macOS are not run in CI: the local checks in CLAUDE.md cover them before each push). (The "one Linux job" above
 has been several parallel jobs with one `ci` result since #1956.) The parity job that needs game data
 stays in `parity-lab/ci/github-actions.yml`, a template for a self-hosted runner only.
@@ -144,20 +145,23 @@ All four vendored crates touched or added by `#2436` are wired through `[patch.c
   in both `Cargo.toml` and `engine/Cargo.toml` (crates.io archive SHA-256
   `033e2edc815d61ab97bd74ed5d1cbea5ebe575218774a7cfedbd3551f0033317`; details in
   [`vendor/rapier3d/README.nvforever.md`](../../vendor/rapier3d/README.nvforever.md)).
-  Only two Rust files differ from upstream `0.36.1`: joining a deferred broad-phase BVH
+  Only three Rust files differ from upstream `0.36.1`: joining a deferred broad-phase BVH
   optimization before `dt <= 0.0` returns (`src/pipeline/physics_pipeline/substep.rs`,
   same fix as Rapier PR #1067) and invoking the already-upstream
   `IslandManager::commit_sleeping_chunks` (present unchanged in upstream `0.36.1`'s
   `src/dynamics/island_manager/sleep.rs`) for sleeping bodies remaining in the awake
-  island after persistent sleep bootstrap (`src/dynamics/island_manager/manager.rs`).
-  Both files are active on all targets (desktop and Android).
+  island after persistent sleep bootstrap (`src/dynamics/island_manager/manager.rs`), and
+  the character controller's repeated queries made once, with the same results to the bit
+  (`src/control/character_controller.rs`).
+  All three are active on all targets (desktop and Android).
 - **`winit` 0.30.13 (Apache-2.0)** — `engine/vendor/winit/` (introduced by `#2436`),
   patched in `engine/Cargo.toml` (details in
   [`engine/vendor/README.md`](../../engine/vendor/README.md#winit-03013-apache-20-rust-windowing-contributors)).
   Carries an Android-only `NVForever controller admission` hook in
   `src/platform/android.rs` and `src/platform_impl/android/mod.rs` so NVForever can
   inspect native Android controller events before `NativeActivity`'s single queue
-  consumer translates them into window events; desktop backends are unchanged.
+  consumer translates them into window events. The desktop changes (macOS pending pointer
+  motion, #9786; Windows monitor handles that became invalid, #9862) are in the vendor notes.
 - **`bevy_winit` 0.20.1 (MIT OR Apache-2.0)** — `engine/vendor/bevy_winit/`, already
   vendored on `main` for Windows script cursor acknowledgement (#2883; archive SHA-256
   `397c685e6ab6d4d87b89fb4ce11993c223d0e3c7b34c415cb4b9f69f213d85b6`; details in

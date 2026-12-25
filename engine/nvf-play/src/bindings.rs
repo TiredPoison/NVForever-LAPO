@@ -1839,8 +1839,10 @@ pub fn set_aim_pixel_velocity(world: &mut World, on: bool) {
     store(world);
 }
 
-/// Take the key off `c` (the Controls page's Delete), keeping its mouse button.
-pub fn clear_key(world: &mut World, c: Control) {
+/// Clear `c` (the Controls page's Delete): its key and its mouse button, or with
+/// Controller chosen its controller button. A mouse button has no other way off a control
+/// but onto another one (#9763).
+pub fn clear_binding(world: &mut World, c: Control) {
     if greyed(world, c) {
         return;
     }
@@ -1851,10 +1853,10 @@ pub fn clear_key(world: &mut World, c: Control) {
         store(world);
         return;
     }
-    let mut x = b.get(c);
-    x.key = None;
-    b.set(c, x);
-    info!("controls: {} key cleared, now {}", Bindings::name(c), x.text());
+    let was = b.get(c).text();
+    b.set(c, Binding::default());
+    info!("controls: {} cleared (was {was})", Bindings::name(c));
+    cancel_input_holds(world);
     store(world);
 }
 
@@ -2072,6 +2074,9 @@ pub struct ControlInput<'w, 's> {
     pub ask: (Option<Res<'w, AskHold>>, Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>),
     /// The vanity camera's double tap on the keyboard ([`KeyTaps`]).
     pub taps: Option<Res<'w, KeyTaps>>,
+    /// The controller's classic V.A.T.S. screen holds its own buttons
+    /// (`crate::vats_mode::ScreenButtons`, #9251).
+    pub screen: Option<Res<'w, crate::vats_mode::ScreenButtons>>,
 }
 
 /// A screen in the world (a co-op question: an invitation, shared progress, the story
@@ -2159,6 +2164,20 @@ pub struct ControlHold {
     /// The glance is up: its input mode holds every control but walking and the few that
     /// leave the game ([`ControlHold::glance_keeps`]).
     pub glance: bool,
+    /// Real-time V.A.T.S. is on (`crate::vats_mode`'s `realtime`): B on a controller leaves
+    /// it, so the controls bound to B are held back meanwhile ([`on_button`]) [design: the
+    /// fork owner 2026-12-11, "B just leaves VATS"].
+    pub pad_back: bool,
+}
+
+/// Whether a controller binding acts on `button`: pressed, held, tapped twice, or as a
+/// combo's second button.
+pub fn on_button(binding: Option<PadBinding>, button: GamepadButton) -> bool {
+    match binding {
+        Some(PadBinding::Press(PadInput::Button(b)) | PadBinding::Hold(b) | PadBinding::Double(b)) => b == button,
+        Some(PadBinding::Combo { button: b, .. }) => b == button,
+        _ => false,
+    }
 }
 
 impl ControlHold {
@@ -2339,6 +2358,32 @@ enum Ask {
     JustReleased,
 }
 
+/// The controller buttons control `c`'s binding uses; a split control still on its
+/// built-in hold ([`SPLITS`]) uses its original control's.
+pub(crate) fn pad_buttons_of(b: &Bindings, c: Control) -> (Control, Vec<GamepadButton>) {
+    let own = match b.pad_binding(c) {
+        Some(PadBinding::BuiltIn) => SPLITS.iter().find(|(s, _, _)| *s == c).and_then(|(_, _, o)| *o).unwrap_or(c),
+        _ => c,
+    };
+    let buttons = match b.pad_binding(own) {
+        Some(PadBinding::Press(PadInput::Button(x)) | PadBinding::Hold(x) | PadBinding::Double(x)) => vec![x],
+        Some(PadBinding::Combo { modifier, button }) => vec![modifier, button],
+        _ => Vec::new(),
+    };
+    (own, buttons)
+}
+
+/// Scripts closed control `c` on the controller: DisableControl of it (of its original
+/// control, for a split on its built-in hold), or DisableButton of a button its binding
+/// uses [documented: DisableControl, "with JIP they also cover a controller";
+/// DisableButton; docs/spec-notes/ext-input.md §3, §3a; #8723]. DisableKey names a
+/// keyboard scancode and is left to the keyboard [hypothesis: the pages say nothing of a
+/// controller for it; docs/handoff/observer-checks/8723-disabled-activate-on-a-controller.md].
+pub(crate) fn script_closes_pad(b: &Bindings, blocked: &crate::script_input::ScriptBlocked, c: Control) -> bool {
+    let (own, buttons) = pad_buttons_of(b, c);
+    blocked.controls.contains(&c) || blocked.controls.contains(&own) || buttons.into_iter().any(|x| blocked.pad_button(x))
+}
+
 /// Existing controller held-state rule, also used by script control events. No
 /// gameplay/script blocking is applied here (control-input-events.md).
 /// [`pad_binding_held`] for control `c`, its binding's kind worked out
@@ -2395,6 +2440,10 @@ impl ControlInput<'_, '_> {
 
     /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,
     /// the mod that consumed it included.
+    pub(crate) fn wheel_consumed(&self, delta: f32) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.wheel_consumed(delta))
+    }
+
     fn held_by_game(&self, c: Control) -> bool {
         (self.kill_cam.as_ref().is_some_and(|k| k.active())
             && !matches!(c, Control::MenuMode | Control::Rest | Control::QuickSave | Control::QuickLoad)
@@ -2402,7 +2451,10 @@ impl ControlInput<'_, '_> {
             && !(crate::kill_cam::move_during() && matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight | Control::Run | Control::AlwaysRun | Control::AutoMove)))
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
+            || self.hold.as_ref().is_some_and(|h| h.pad_back && self.controller() && on_button(self.bindings.pad_binding(c), GamepadButton::East))
             || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
+            // The controller's classic V.A.T.S. screen's own buttons (#9251).
+            || self.screen.as_ref().is_some_and(|s| s.holds(&self.bindings, c))
     }
 
     /// A controller works the controls.
@@ -2428,7 +2480,17 @@ impl ControlInput<'_, '_> {
         self.sticks.as_ref().map(|s| self.pads.filter_sticks(s))
     }
 
+    /// Scripts closed `c` on the controller ([`script_closes_pad`]), or closed the press
+    /// its button is still in ([`crate::script_input::ScriptBlocked::pad_latched`]). Only
+    /// the press: a release still reaches the controls, as a disabled key's does.
+    fn pad_script_closed(&self, c: Control) -> bool {
+        self.blocked.as_deref().is_some_and(|b| b.pad_latched.contains(&c) || script_closes_pad(&self.bindings, b, c))
+    }
+
     fn pad_is(&self, c: Control, ask: Ask) -> bool {
+        if !matches!(ask, Ask::JustReleased) && self.pad_script_closed(c) {
+            return false;
+        }
         // A hold, a double tap, a combo, or a press sharing its button: as worked out.
         if let Some(v) = self.resolver.as_ref().and_then(|r| r.get(c)) {
             return match ask {
@@ -2695,6 +2757,19 @@ mod tests {
         assert!(pad.holds(Control::Hotkey1, true) && pad.holds(Control::Jump, true));
         assert!(!pad.holds(Control::Hotkey1, false), "the keyboard keeps its hotkeys");
         assert!(!pad.holds(Control::Forward, true), "the glance walks on");
+    }
+
+    #[test]
+    fn real_time_vats_holds_back_what_is_bound_to_b() {
+        use GamepadButton::{East, North, South};
+        assert!(on_button(Some(PadBinding::Press(PadInput::Button(East))), East));
+        assert!(on_button(Some(PadBinding::Hold(East)), East));
+        assert!(on_button(Some(PadBinding::Double(East)), East));
+        assert!(on_button(Some(PadBinding::Combo { modifier: North, button: East }), East));
+        assert!(!on_button(Some(PadBinding::Combo { modifier: East, button: South }), East), "B only held as a modifier");
+        assert!(!on_button(Some(PadBinding::Press(PadInput::Button(South))), East));
+        assert!(!on_button(Some(PadBinding::BuiltIn), East));
+        assert!(!on_button(None, East));
     }
 
     #[test]
@@ -3184,6 +3259,30 @@ Rumble=1"), "{text}");
         assert_eq!(b.rebind(Control::Use, Input::Mouse(MouseButton::Right)), [Control::Block]);
         assert_eq!(b.get(Control::Block).mouse, Some(MouseButton::Left));
         assert_eq!(b.get(Control::Use).mouse, Some(MouseButton::Right));
+    }
+
+    /// #9763: a mouse button bound to a control moves there from the control that had it,
+    /// and clearing the control takes off its mouse button as well as its key, which an INI
+    /// keeps.
+    #[test]
+    fn clearing_a_control_takes_its_mouse_button_too() {
+        let mut world = World::new();
+        world.insert_resource(Bindings::game_defaults());
+        let get = |w: &World, c| w.resource::<Bindings>().get(c);
+        // The World Map has no key until the player binds one.
+        rebind(&mut world, Control::OpenWorldMap, Input::Key(KeyCode::KeyM));
+        let key = Some(KeyCode::KeyM);
+        rebind(&mut world, Control::OpenWorldMap, Input::Mouse(MouseButton::Right));
+        assert_eq!(get(&world, Control::OpenWorldMap), Binding { key, mouse: Some(MouseButton::Right) });
+        assert_eq!(get(&world, Control::Block).mouse, None, "the button moved from Block");
+        clear_binding(&mut world, Control::OpenWorldMap);
+        assert_eq!(get(&world, Control::OpenWorldMap), Binding::default());
+        // The button is free: Block takes it back from nobody.
+        assert!(world.resource_mut::<Bindings>().rebind(Control::Block, Input::Mouse(MouseButton::Right)).is_empty());
+        let text = with_controls("", world.resource::<Bindings>());
+        let mut back = Bindings::game_defaults();
+        read_controls(&text, &mut back, &mut Vec::new());
+        assert_eq!(back.get(Control::OpenWorldMap), Binding::default(), "cleared in the INI too");
     }
 
     /// #6536: Vanity Camera's key is Grab's (Z) until bound elsewhere: rebinding Grab takes it

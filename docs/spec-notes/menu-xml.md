@@ -85,6 +85,14 @@ own rules are not known]:
   `include` or `template`), those trailing elements are hoisted onto the enclosing parent
   so they are not dropped as unknown operators (explicitly closed traits keep unknown
   inner tags inside the trait and still warn);
+- [hypothesis] an element that is no operator (a trait, tile, `include` or `template`)
+  written inside an operator that stands directly in a tile, or at the top of a prefab,
+  rather than inside a trait, is kept on that tile after the operator, with a warning; the
+  operator itself stays as it was (`xml::take_traits_out_of_tile_operator`). Kill Feed
+  (ESPless)'s `combatlog.xml` puts a `<_KF_Attacker>` inside such an `<add>` in each of its
+  ten feed rows [observed: player report R-WKRV6QE8 log, #9042]; dropping it left the rows
+  without that trait. Inside a trait an operator's non-operator element is still dropped
+  with `is no operator`. Observer check 9042-trait-in-tile-level-operator;
 - what is still open at the end of a file is closed there (each included file is read
   on its own, so this stays inside the include);
 - a start tag cut short by `<` ends there: open when the cutting tag is its own closing
@@ -1365,9 +1373,19 @@ this change.
    descendants pass `mod_tile_drawn` without an archived name comparison, including
    name collisions; the archived baseline is built without UIO [design].
 
+   A menu entry whose file the menu's own content already includes (directly, through
+   nested includes, or inside a template body) is skipped with the reason "already
+   included by the menu": MCM's `start_menu.xml` includes `includes_StartMenu.xml`,
+   which includes `MCM\MCM.xml`, while UIO's `supported.txt` lists
+   `mcm\mcm.xml:startmenu` too, and adding it twice builds two `MCM` tiles and runs
+   its prefab entries twice (#9269). [hypothesis: UIO itself does not add such a file
+   a second time; the original builds one MCM; UIO's code not read.] Only the menu's
+   file counts, not another UIO entry's addition, so two entries may add one file to
+   two tiles [design].
+
    [design] Reports distinguish unique applied entries from application counts
    (prefabs can be read repeatedly), and skip reasons condition false, file missing,
-   target missing. Target missing also means not loaded yet in the current tree.
+   target missing, already included by the menu. Target missing also means not loaded yet in the current tree.
    The game uses `GameData::load_order` and logs decisions at startup and new
    applications during menu lifetime sync. `fnvtool ui menus|tree|mod-tiles` includes
    a `uio` report; it discovers top-level .esm/.esp names in Data and overlays for
@@ -1921,7 +1939,7 @@ menu layouts.
   default 0), and `user3` (y offset, default 0), plus `NOGLOW_BRANCH/TEM_TitleText`,
   `NOGLOW_BRANCH/TEM_TextInputBox/TEM_InputText`, and `NOGLOW_BRANCH/TEM_OKButton`.
 - [design: `crates/fnv-game/src/ui_text_input.rs`, `crates/fnv-game/src/ui_loading.rs`,
-  `crates/fnv-game/src/nvse_jip12.rs`, `engine/nvf-play/src/chargen.rs`]
+  `crates/fnv-extender/src/nvse_jip12.rs`, `engine/nvf-play/src/chargen.rs`]
   - While `ShowTextInputMenu` is active (`Game::text_input().is_some()`),
     `ui_loading::sync` prefers `nvse\plugins\textinput\texteditmenu.xml` when present in
     the VFS, falling back to the indexed `TextEditMenu` class path

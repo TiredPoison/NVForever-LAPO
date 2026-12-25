@@ -2,15 +2,17 @@
 // docs/design/graphics-enhanced.md §3.28) [design]: NVForever's own, not a fact about the
 // original. Written by the NIF main pass (nif_material.wesl), read by nvforever's passes
 // (surface_buffer_view.wesl, surface_buffer_count.wesl, and the reflection pass of a later
-// slice). Every target is cleared to 0 each frame, and 0 means "no data" in each.
+// slice). Since #8634 slice a every opaque material of the main opaque pass writes it too
+// (the general writer: the normal, roughness and the bounce light's kind, mark 0, W 0). Every
+// target is cleared to 0 each frame, and 0 means "no data" in each.
 //
 // Target 0, `nvf_surface_0` (Rgb10a2Unorm):
 // - r, g: the world-space normal the forward shading lit with (pbr_input.N), octahedral
 //   (Cigolle et al. 2014, "A Survey of Efficient Representations for Independent Unit
 //   Vectors", JCGT 3(2)), each axis from [-1, 1] to [0, 1]: 10 + 10 bits.
 // - b: the perceptual roughness the forward shading used (0 to 1): 10 bits.
-// - a: the mark (2 bits, k / 3): which cube the forward shading reflected there. 0 nothing
-//   written (no data: the normal and roughness mean nothing); [`MARK_VIEW_CUBE`] the view's
+// - a: the mark (2 bits, k / 3): which cube the forward shading reflected there. 0 no cube
+//   (the normal and roughness hold where target 1's kind is above 0); [`MARK_VIEW_CUBE`] the view's
 //   reflection cube alone; [`MARK_PROBES`] Bevy's light-probe lookup with room probes in the
 //   view (the view's cube, or a room probe whose box holds the fragment blended over it); 3 is
 //   kept for a later writer (the sky's diffuse cube along the reflection, which Physical
@@ -25,16 +27,28 @@
 //   (`nvf_surface_fog_share`). The square root gives a
 //   dielectric's F0 = 0.04 about 51 steps instead of 10. Squared back, W.
 // - a: one byte shared by two readers (`nvf_surface_pack`, the only encode; `nvf_surface_bounce`
-//   and `nvf_surface_metallic`, the only decodes). Its top 2 bits are the screen-space bounce
-//   light's kind (#8634; 0 here, where nothing writes one yet). Its lower 6 bits are the
-//   metallic the forward shading lit with (0 to 1 in 64 steps), as it is: no occlusion or fog
-//   in it, unlike W (read by nvforever rain_wet.wesl and rain_impacts.wesl, which must tell
-//   metal from a dark or occluded dielectric; the reflection passes read r, g, b only). The
-//   target is written whole and never blended (bevy_pbr mesh.rs), so the byte is the material's.
+//   and `nvf_surface_metallic`, the only decodes).
+//   Its top 2 bits are the screen-space bounce light's kind (#8634, slice a): whether the texel
+//   holds a surface the bounce light may use, and which. [`KIND_NONE`] no data (the sky,
+//   cleared; unlit, first-person, blended or transmissive shapes); [`KIND_FOLIAGE`] grass, leaf
+//   cards and tree billboards; 2 is kept for a later writer; [`KIND_SOLID`] every other opaque
+//   or alpha-tested lit surface. Independent of the mark: a texel can hold a kind with mark 0
+//   (normal and roughness valid, W 0), which the reflections, reading only where the mark is
+//   set, never use. CPU mirror: nvforever surface_buffer.rs `Kind`.
+//   Its lower 6 bits are the metallic the forward shading lit with (0 to 1 in 64 steps), as it
+//   is: no occlusion or fog in it, unlike W (read by nvforever rain_wet.wesl and
+//   rain_impacts.wesl, which must tell metal from a dark or occluded dielectric; the reflection
+//   passes read r, g, b only). 0 from the general writers (`nvf_surface_1`); the NIF reflection
+//   writer stores its own (`nvf_surface_1m`). The target is written whole and never blended
+//   (bevy_pbr mesh.rs), so the byte is the material's.
 
 const MARK_NONE: u32 = 0u;
 const MARK_VIEW_CUBE: u32 = 1u;
 const MARK_PROBES: u32 = 2u;
+
+const KIND_NONE: u32 = 0u;
+const KIND_FOLIAGE: u32 = 1u;
+const KIND_SOLID: u32 = 3u;
 
 // The sign of each axis, 1 for 0.
 fn nvf_surface_sign(v: vec2<f32>) -> vec2<f32> {
@@ -66,8 +80,13 @@ fn nvf_surface_pack(kind: u32, metallic: f32) -> f32 {
     return f32(min(kind, 3u) * 64u + u32(round(saturate(metallic) * 63.0))) / 255.0;
 }
 
+// Target 1's value for a weight W and the bounce light's kind (metallic 0).
+fn nvf_surface_1(w: vec3<f32>, kind: u32) -> vec4<f32> {
+    return vec4(sqrt(saturate(w)), nvf_surface_pack(kind, 0.0));
+}
+
 // Target 1's value for a weight W, a bounce kind and a metallic.
-fn nvf_surface_1(w: vec3<f32>, kind: u32, metallic: f32) -> vec4<f32> {
+fn nvf_surface_1m(w: vec3<f32>, kind: u32, metallic: f32) -> vec4<f32> {
     return vec4(sqrt(saturate(w)), nvf_surface_pack(kind, metallic));
 }
 

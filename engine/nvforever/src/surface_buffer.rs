@@ -5,8 +5,11 @@
 //! are listed once, in vendored bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`; their encoding
 //! is nvf_assets `surface_buffer.wesl`'s: the normal, roughness and a mark, and the weight the
 //! forward shading gave the view's reflection cube, written by the NIF main pass where it read the
-//! cube (an authored material, nvf_assets nif_material.wesl); every other shader writes zero ("no
-//! data").
+//! cube (an authored material, nvf_assets nif_material.wesl). Since #8634 slice a every opaque
+//! material of the main opaque pass (the NIF material, the landscape, grass, trees, the code mods'
+//! material and Bevy's own) writes its lit normal and roughness, mark 0, and the bounce light's
+//! kind in target 1's alpha (`Kind`, the tests' mirror); unlit, first-person, blended and transmissive draws, and
+//! the sky, write zero ("no data"). When the buffer is on is unchanged by that slice.
 //!
 //! The readers: the screen-space reflections ([`reflect`], the row Screen-space reflections
 //! (experimental), off in every preset), and the developer view ([`view`], its developer aid). The
@@ -150,6 +153,45 @@ pub(crate) fn bytes_at(width: u32, height: u32, samples: u32) -> u64 {
     let per_pixel: u64 = NVF_SURFACE_BUFFER_TARGETS.iter().map(|t| u64::from(t.format.block_copy_size(None).unwrap_or(0))).sum();
     let layers = if samples > 1 { u64::from(samples) + 1 } else { 1 };
     per_pixel * layers * u64::from(width) * u64::from(height)
+}
+
+/// The screen-space bounce light's kind in target 1's alpha (#8634, slice a; nvf_assets
+/// surface_buffer.wesl `KIND_*`, `nvf_surface_1`, `nvf_surface_bounce`) [design]: the CPU
+/// mirror of its encoding, the top 2 bits of an Rgba8Unorm channel whose lower 6 hold the metallic
+/// (#8786; `nvf_surface_pack`), held to the shader's constants and
+/// formulas by the tests below. Nothing on the CPU reads the buffer, so the mirror is the
+/// tests' alone.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// No data: the sky (cleared), unlit, first-person, blended or transmissive shapes.
+    NoData = 0,
+    /// Grass, leaf cards and tree billboards.
+    Foliage = 1,
+    /// Kept for a later writer.
+    Kept = 2,
+    /// Every other opaque or alpha-tested lit surface.
+    Solid = 3,
+}
+
+#[cfg(test)]
+impl Kind {
+    pub(crate) const ALL: [Kind; 4] = [Kind::NoData, Kind::Foliage, Kind::Kept, Kind::Solid];
+
+    /// The byte the shader stores for the kind with metallic 0 (`nvf_surface_pack`: k * 64).
+    pub(crate) fn byte(self) -> u8 {
+        (self as u8) << 6
+    }
+
+    /// The kind a stored byte reads as (`nvf_surface_bounce`: the byte's top 2 bits).
+    pub(crate) fn of_byte(byte: u8) -> Kind {
+        match byte >> 6 {
+            0 => Kind::NoData,
+            1 => Kind::Foliage,
+            2 => Kind::Kept,
+            _ => Kind::Solid,
+        }
+    }
 }
 
 /// Whether the buffer is asked for at the start: the reflections running (the row on with a
@@ -324,9 +366,14 @@ pub(crate) fn held_change(holds: bool, released: bool, camera: bool) -> Option<H
 /// other textures, and the ones no longer asked for are dropped by the cache. A view without an
 /// extracted camera this frame (the camera off, or its window minimised: Bevy keeps its
 /// `ViewTarget`) asks for none and drops its own, so the cache frees them; the component stays,
-/// so the opaque pipelines keep their key bit and nothing is specialised again on its return.
+/// so the opaque pipelines keep their key bit and nothing is specialised again on its return. So
+/// does a view still extracted that has no `ViewTarget` this frame (vendored bevy_render
+/// `prepare_view_targets` takes it away while the window's swap-chain texture is not acquired:
+/// Alt-Tab, a fullscreen switch), as reflect.rs `prepare` does: let go without a line (the lines
+/// speak of the camera, which is still on) and made again without one when it is back (#8336;
+/// until then the query left such a view out and its textures stayed held).
 fn prepare(
-    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
+    mut views: Query<(Option<&ViewTarget>, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
     mut released: Local<bool>,
@@ -336,10 +383,10 @@ fn prepare(
             info!("{}", change.line("surface buffer"));
             *released = change == Held::Released;
         }
-        if !camera {
+        let Some(target) = target.filter(|_| camera) else {
             buffer.textures.clear();
             continue;
-        }
+        };
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         let size = target.main_texture().size();
         buffer.textures = NVF_SURFACE_BUFFER_TARGETS
@@ -427,6 +474,18 @@ mod tests {
         assert_eq!(held_change(true, false, false), Some(Held::Released));
         assert_eq!(held_change(false, true, false), None, "already released");
         assert_eq!(held_change(false, true, true), Some(Held::Back));
+    }
+
+    /// A view still extracted without its `ViewTarget` this frame (the swap-chain texture not
+    /// acquired) is still visited, so its textures are let go (#8336): the query takes the target
+    /// as optional, and a view without one clears its textures as a camera-off does.
+    #[test]
+    fn a_view_without_its_target_lets_its_textures_go() {
+        let source = include_str!("surface_buffer.rs").replace("\r\n", "\n");
+        let start = source.find("fn prepare(").expect("prepare");
+        let body = &source[start..start + source[start..].find("\n}\n").expect("prepare's end")];
+        assert!(body.contains("Query<(Option<&ViewTarget>, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>"), "{body}");
+        assert!(body.contains("let Some(target) = target.filter(|_| camera) else {\n            buffer.textures.clear();\n            continue;\n        };"), "{body}");
         assert_eq!(Held::Released.line("surface buffer"), "surface buffer: the world camera is off: its textures released");
         assert_eq!(Held::Back.line("surface buffer"), "surface buffer: the world camera is back: its textures made again");
     }
@@ -509,6 +568,28 @@ mod tests {
         // roughness and mark, 8 bits a channel for the weight.
         assert_eq!(NVF_SURFACE_BUFFER_TARGETS[0].format, TextureFormat::Rgb10a2Unorm);
         assert_eq!(NVF_SURFACE_BUFFER_TARGETS[1].format, TextureFormat::Rgba8Unorm);
+    }
+
+    /// The bounce light's kind (#8634): the shader's constants and its writer's and reader's
+    /// formulas are the mirror's; each kind is exact in the 8-bit channel and reads back as
+    /// itself, a step off too.
+    #[test]
+    fn the_bounce_kind_matches_the_shader() {
+        let shader = include_str!("../../nvf-assets/src/surface_buffer.wesl").replace("\r\n", "\n");
+        for (name, kind) in [("KIND_NONE", Kind::NoData), ("KIND_FOLIAGE", Kind::Foliage), ("KIND_SOLID", Kind::Solid)] {
+            assert!(shader.contains(&format!("const {name}: u32 = {}u;", kind as u8)), "{name}");
+        }
+        assert!(shader.contains("fn nvf_surface_pack(kind: u32, metallic: f32) -> f32 {\n    return f32(min(kind, 3u) * 64u + u32(round(saturate(metallic) * 63.0))) / 255.0;\n}"), "the one encode: the kind in the top 2 bits");
+        assert!(shader.contains("fn nvf_surface_1(w: vec3<f32>, kind: u32) -> vec4<f32> {\n    return vec4(sqrt(saturate(w)), nvf_surface_pack(kind, 0.0));\n}"), "the general writer stores the kind with metallic 0");
+        assert!(shader.contains("fn nvf_surface_bounce(t1: vec4<f32>) -> u32 {\n    return nvf_surface_byte(t1) >> 6u;\n}"), "the reader takes the top 2 bits");
+        assert_eq!(Kind::ALL.map(Kind::byte), [0, 64, 128, 192]);
+        for kind in Kind::ALL {
+            // Whatever metallic shares the byte, the kind reads back.
+            for metallic in [0u8, 1, 31, 63] {
+                assert_eq!(Kind::of_byte(kind.byte() | metallic), kind, "{kind:?} {metallic}");
+            }
+        }
+        assert_eq!((Kind::of_byte(63), Kind::of_byte(64)), (Kind::NoData, Kind::Foliage), "the step between two kinds");
     }
 
     fn fragment(key: MeshPipelineKey) -> (Vec<ShaderDefVal>, Vec<Option<ColorTargetState>>) {

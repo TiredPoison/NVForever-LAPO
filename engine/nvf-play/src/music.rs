@@ -65,6 +65,7 @@
 //! (`--music-volume`). One log line per set started, per change of layers, per battle,
 //! per script request and per incidental phrase; a `music summary` line at the end.
 
+use fnv_extender::traits::*;
 use crate::hitvol::HitVolumes;
 use crate::player::Player;
 use crate::script::{with_world, ScriptState};
@@ -611,18 +612,22 @@ pub struct MusicCues {
     /// A level was just earned (`crate::xp_meter`, as its level-up sound plays): the
     /// default objects' Level Up Music plays once, if its file is there (#991).
     pub level_up: bool,
+    /// The default objects' Level Up Music was heard for a level whose menu has not yet
+    /// opened: the menu's own fanfare (`MUSSuccess`, `crate::ui_sounds`) is not played
+    /// over it, one fanfare per level (#9075).
+    pub level_up_heard: bool,
     requests: Vec<FormId>,
-    /// SetMusicState's requests (`fnv_game::nvse_ttw`): 0 stop, 1 pause, 2 resume.
+    /// SetMusicState's requests (`fnv_extender::nvse_ttw`): 0 stop, 1 pause, 2 resume.
     states: Vec<u8>,
     next: f32,
 }
 
-/// The audio markers between the music and scripts (`fnv_game::nvse_jg9`): their values
+/// The audio markers between the music and scripts (`fnv_extender::nvse_jg9`): their values
 /// told to the game once they are read, the marker whose music plays told every frame,
 /// and the markers a script changed (AudioMarkerSetController, AudioMarkerSetProperty)
 /// changed here, so the music picks from them from then on.
-fn script_markers(places: Option<ResMut<AudioPlaces>>, music: Option<Res<Music>>, script: Option<ResMut<crate::script::ScriptState>>, mut plugins: Local<Option<HashMap<u32, fnv_game::nvse_jg9::MarkerValues>>>) {
-    use fnv_game::nvse_jg9::MarkerValues;
+fn script_markers(places: Option<ResMut<AudioPlaces>>, music: Option<Res<Music>>, script: Option<ResMut<crate::script::ScriptState>>, mut plugins: Local<Option<HashMap<u32, fnv_extender::nvse_jg9::MarkerValues>>>) {
+    use fnv_extender::nvse_jg9::MarkerValues;
     let (Some(mut places), Some(mut script)) = (places, script) else { return };
     let Some(rt) = script.rt.as_mut() else { return };
     let st = &mut rt.game.other.jg9;
@@ -736,8 +741,8 @@ fn cues(
                 by = by.or(Some(id));
             }
         }
-        // ToggleCombatMusic 0 keeps the battle music off (`fnv_game::nvse_jg7`).
-        cues.combat = combat.is_some() && !fnv_game::nvse_jg7::combat_music_off();
+        // ToggleCombatMusic 0 keeps the battle music off (`fnv_extender::nvse_jg7`).
+        cues.combat = combat.is_some() && !fnv_extender::nvse_jg7::combat_music_off();
         cues.alert = alert || combat.is_some();
         cues.by = combat.or(by);
         for f in factions {
@@ -1133,6 +1138,8 @@ fn play(
     // `DefaultSuccess`, whose `special\success.mp3` is not shipped, so with the shipped
     // data nothing plays and the level-up sound alone is heard (default-objects.md).
     if std::mem::take(&mut cues.level_up) && !music.dead {
+        // A level whose menu never opened (the player died) leaves nothing for this one.
+        cues.level_up_heard = false;
         let dobj = places.forms.default_objects.get(audio::DEFAULT_LEVEL_UP_MUSIC).copied().filter(|&m| m != 0).and_then(|m| places.forms.music.get(&m));
         match dobj.and_then(|t| Some((t, wanted_type(t)?))).filter(|(_, w)| w.files.iter().flatten().any(|f| music.playable(&data.vfs, f))) {
             Some((ty, mut w)) => {
@@ -1147,6 +1154,7 @@ fn play(
                     let t = music.start(&mut commands, &data.vfs, &mut assets, &w, now, Slot::Script);
                     music.script = Some(t);
                     music.level_ups += 1;
+                    cues.level_up_heard = true;
                 }
             }
             None => info!("music: level up: the default objects' level-up music {} has no file to play", dobj.and_then(|t| t.edid.as_deref()).unwrap_or("(none)")),
@@ -1618,7 +1626,7 @@ impl Plugin for MusicPlugin {
                 key: "music",
                 group: crate::pause::GROUP_MENUS,
                 label: "Play Music",
-                note: "On: the music of the place you are in plays. Off: it is silent and goes on unheard.",
+                note: "On: the music of the place you are in and the radios' songs play. Off: they are silent and go on unheard; radio talk is still heard.",
                 switches: "--no-music",
                 get: |w| w.resource::<MusicSettings>().play,
                 set: |w, on| w.resource_mut::<MusicSettings>().play = on,

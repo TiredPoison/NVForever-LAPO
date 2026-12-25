@@ -290,7 +290,7 @@ pub(super) fn progress(
     p.peer_actors = stand_ins(role == Role::Host, coop.peers.iter().map(|(&id, q)| (id, q.actor)));
     p.peer_spots = if role == Role::Host { coop.peers.iter().filter_map(|(&id, q)| q.newest().map(|s| (id, (space_of(s.place), s.feet)))).collect() } else { Default::default() };
     // Kept after a player leaves: its drop is told by its name, not "Player 2".
-    let names: Vec<(u8, String)> = coop.peers.iter().map(|(id, q)| (*id, label(*id, &q.name))).collect();
+    let names: Vec<(u8, String)> = coop.peers.iter().map(|(id, q)| (*id, q.shown_name(*id))).collect();
     p.peer_names.extend(names);
     let now = std::time::Instant::now();
     take_heard(coop, p, now);
@@ -330,7 +330,7 @@ pub(super) fn progress(
             }
         }
         // Not a guest (any more): the host's quests and story are this game's no longer.
-        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() => {
+        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() || !g.coop_rewards_taken.is_empty() => {
             g.coop_forget_host_quests();
             g.coop_host_story = Default::default();
             g.coop_host_name = None;

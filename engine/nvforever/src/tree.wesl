@@ -49,6 +49,8 @@ import nvforever::wind_field::{nvf_tree_sway, nvf_wind_gust, nvf_wind_push};
 @if(!PREPASS_PIPELINE && TREE_BARK) import bevy_pbr::decal::clustered::apply_decals;
 @if(!PREPASS_PIPELINE) import nvforever::veg_wet::{veg_wet_film, veg_wet_foliage, veg_wet_bark, veg_wet_look, veg_wet_roughness, veg_wet_reflectance, veg_wet_on, VEG_WET_MARK, VEG_WET_SOLID, VEG_LEAF_DARKEN, VEG_LEAF_SHEEN, VEG_BARK_DARKEN};
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
+// NVForever surface buffer, the general writer's encoding (#8634).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_FOLIAGE};
 // The prepass view bind group holds the globals at binding 1 (the main pass at 11).
 @if(PREPASS_PIPELINE) @group(0) @binding(1) var<uniform> globals: Globals;
 
@@ -327,6 +329,14 @@ fn fragment(
     }
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
+    // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+    // surface_buffer.wesl): the normal and perceptual roughness the call above lit with, mark 0, W
+    // 0; foliage (this fragment serves leaf cards and billboards alone; the bark is drawn by
+    // Bevy's own material).
+    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
+        out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+        out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
+    }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     // The vegetation mark (nvforever::veg_wet `VEG_WET_MARK`) where the fragment owns its pixel:
     // the wet ground's composite leaves it to the look above. Elsewhere the alpha as before: the
