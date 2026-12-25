@@ -4104,7 +4104,7 @@ fn update_cloud_archetype_uniform(
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
     mut logged_amount: Local<(Option<LoggedTerms>, Option<LoggedTerms>)>,
-    mut lightning: Local<LightningStrikeState>,
+    (mut lightning, cloud_flash): (Local<LightningStrikeState>, Option<Res<crate::cloud_flash::CloudFlash>>),
     wind: Option<Res<crate::wind_field::WindState>>,
     march: Option<Res<CloudMarch>>,
 ) {
@@ -4308,6 +4308,11 @@ fn update_cloud_archetype_uniform(
         time.elapsed_secs_f64(),
         lab_flash > 1e-4,
     );
+    // With the "Lightning inside clouds" row the flash has one place for everything: the glow's
+    // (cloud_flash.rs `CloudFlash::shared_place`, set in Update before this), so the clouds in
+    // reflections (cloud_ibl.wesl) light where the glow is drawn. Row off, the lab's forced flash
+    // or no flash: the place above, as before the row.
+    let flash_pos = cloud_flash.as_deref().and_then(|f| f.shared_place(lab_flash > 1e-4)).map_or(flash_pos, |p| p.extend(flash_pos.w));
 
     // LAB high: the high layer's terms from the weather's own covers (0 with `high` off), eased in
     // the atmosphere state so a cover composed mid-fade does not pop it.

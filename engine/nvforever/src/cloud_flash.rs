@@ -28,6 +28,19 @@
 //!   added after the history [design; after Weick and Zhou, "Simulating Tropical Weather in Far
 //!   Cry 6", GDC 2022, slide 122 / guide section 46: the flash lit in the upsample, not in the
 //!   history-producing march; no code or numbers taken].
+//! - **The "Lightning inside clouds" row** (weather_options.rs `Choice::CloudLightning`, read once
+//!   a frame into [`CloudFlash::shaped`]): the glow tells apart where the cloud lies against the
+//!   flash, from the far image's own distance and alpha, still after the history and with no
+//!   march ([`shaped_gain`], cloud_flash.wesl `nvf_cloud_flash_shaped`): a cloud before the flash
+//!   is backlit (bright thin rims, dim thick cores), one about it glows from inside, one beyond
+//!   it shows a lit face. The dome layers pass the flash through their thin parts
+//!   ([`dome_gain_shaped`]), and the archetype clouds' own flash place (the clouds in
+//!   reflections, cloud_ibl.wesl) is this one ([`CloudFlash::shared_place`]). Row off: the codes
+//!   ([`SHAPED`], [`DOME_SHAPED`]) are not sent and each of the three draws as before the row
+//!   [design; after Bauer, "Creating the Atmospheric World of Red Dead Redemption 2", SIGGRAPH
+//!   2019, slides 38-41 as our notes index them (lightning as a few lights with a distance
+//!   falloff and a simplified exponential extinction; the slides' details are unverified here):
+//!   inspiration only, no code or numbers taken].
 //! - **Off** with Advanced weather off, indoors and between flashes: [`CloudFlash::on`] is false
 //!   and every consumer draws as it did before.
 //!
@@ -67,6 +80,28 @@ pub const DOME_SPREAD: f32 = 0.12;
 /// The sky's `preset.w` while a flash is on: the place's direction z plus this; 0 off.
 pub const DOME_ON: f32 = 4.0;
 
+// The "Lightning inside clouds" row (weather_options.rs `Choice::CloudLightning`): the glow told
+// apart by where the cloud lies against the flash ([`shaped_gain`]). Every number here is ours,
+// by eye, and compared with cloud_flash.wesl by a test [design].
+/// The resolve's `flash.w` with the row on (1 without it: the glow as it was before the row).
+pub const SHAPED: f32 = 2.0;
+/// A backlit cloud: the light its thin parts pass on at their brightest ([`silver`] 1), and
+/// what a thick core still lets through, times the flash light.
+pub const BACK_RIM: f32 = 1.4;
+pub const BACK_CORE: f32 = 0.18;
+/// The lit face of a cloud beyond the flash, times the flash light (the weaker back-scatter).
+pub const FRONT_GAIN: f32 = 0.55;
+/// How much the depth between the cloud and the flash along the ray counts in the falloff,
+/// against the ray's miss distance (1).
+pub const DEPTH_FADE: f32 = 0.4;
+/// Within about this many radii of the flash a cloud counts as lit from inside.
+pub const INSIDE_SOFT: f32 = 0.75;
+/// The sky's `preset.w` offset with the row on ([`DOME_ON`] without it).
+pub const DOME_SHAPED: f32 = 8.0;
+/// The dome layers' lobe with the row on: times this where the layer is thin, and where opaque.
+pub const DOME_THIN: f32 = 1.5;
+pub const DOME_THICK: f32 = 0.45;
+
 /// Whether medium_resolve.wesl adds the glow after the history (the resolve uniform carries
 /// [`CloudFlash::resolve`]). While it does not, the archetype march keeps its own flash
 /// ([`lit_after_history`]); a test holds this and the shader together.
@@ -99,6 +134,11 @@ pub struct CloudFlash {
     pub light: Vec3,
     /// Where it lights the clouds from (Bevy world).
     pub place: Vec3,
+    /// The "Lightning inside clouds" row (weather_options.rs `Choice::CloudLightning`), as
+    /// [`follow_flash`] read it: the glow backlights the clouds before the flash, lights those
+    /// about it from inside and the faces of those beyond ([`shaped_gain`]). False: the glow as
+    /// it was before the row.
+    pub shaped: bool,
 }
 
 impl CloudFlash {
@@ -108,15 +148,23 @@ impl CloudFlash {
     }
 
     /// The resolve's two vectors (medium_resolve.wesl `flash`, `flash_at`) for a camera at
-    /// `origin`: the light with w 1 while on, and the place from the camera with w the inverse
-    /// of [`STRIKE_RADIUS`]; zeros while off. Read by medium.rs once the resolve is wired
-    /// ([`RESOLVE_WIRED`]).
+    /// `origin`: the light with w 1 while on ([`SHAPED`] with the row), and the place from the
+    /// camera with w the inverse of [`STRIKE_RADIUS`]; zeros while off. Read by medium.rs once
+    /// the resolve is wired ([`RESOLVE_WIRED`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolve(&self, origin: Vec3) -> (Vec4, Vec4) {
         if !self.on() || !origin.is_finite() {
             return (Vec4::ZERO, Vec4::ZERO);
         }
-        (self.light.extend(1.0), (self.place - origin).extend(1.0 / STRIKE_RADIUS))
+        (self.light.extend(if self.shaped { SHAPED } else { 1.0 }), (self.place - origin).extend(1.0 / STRIKE_RADIUS))
+    }
+
+    /// The one place of the flash for the clouds' own lighting (cloud_archetypes.rs
+    /// `flash_pos`: the clouds in reflections, cloud_ibl.wesl), so it and the glow drawn agree:
+    /// with the row on and a flash lit, and not for the lab's forced flash (`lab_forced`), which
+    /// keeps its place before the camera. `None`: the archetype's own place, as before the row.
+    pub fn shared_place(&self, lab_forced: bool) -> Option<Vec3> {
+        (self.shaped && !lab_forced && self.on()).then_some(self.place)
     }
 }
 
@@ -129,12 +177,13 @@ impl ExtractResource<RenderApp> for CloudFlash {
 }
 
 /// The sky's `preset.zw` for a camera at `cam` (cloud_flash.wesl `nvf_cloud_flash_dome`): the
-/// place's direction's x, and its z plus [`DOME_ON`]; (0, 0) while off or when the place is
-/// below the camera's horizon (the layers are above it).
+/// place's direction's x, and its z plus [`DOME_ON`] ([`DOME_SHAPED`] with the row,
+/// [`CloudFlash::shaped`]); (0, 0) while off or when the place is below the camera's horizon
+/// (the layers are above it).
 pub fn dome_code(flash: Option<&CloudFlash>, cam: Vec3) -> (f32, f32) {
     let Some(f) = flash.filter(|f| f.on()) else { return (0.0, 0.0) };
     match (f.place - cam).try_normalize() {
-        Some(d) if d.y > 0.0 => (d.x, d.z + DOME_ON),
+        Some(d) if d.y > 0.0 => (d.x, d.z + if f.shaped { DOME_SHAPED } else { DOME_ON }),
         _ => (0.0, 0.0),
     }
 }
@@ -148,17 +197,66 @@ pub fn dome_gain(dir: Vec3, to: Vec3) -> f32 {
     DOME_FLOOR + (DOME_PEAK - DOME_FLOOR) * ((c - 1.0) / DOME_SPREAD).exp()
 }
 
+/// The dome layers' lobe with the row on, for a layer of alpha `alpha` (cloud_flash.wesl
+/// `nvf_cloud_flash_dome`'s shaped branch, the same arithmetic): [`dome_gain`]'s floor, and its
+/// lobe times [`DOME_THIN`] where the layer is thin down to [`DOME_THICK`] where it is opaque.
+/// The blend weighs the glow by the alpha once more, so clear sky still gets none.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn dome_gain_shaped(dir: Vec3, to: Vec3, alpha: f32) -> f32 {
+    let c = dir.dot(to).clamp(-1.0, 1.0);
+    let lobe = (DOME_PEAK - DOME_FLOOR) * ((c - 1.0) / DOME_SPREAD).exp();
+    let thin = 1.0 - alpha.clamp(0.0, 1.0);
+    DOME_FLOOR + lobe * (DOME_THICK + (DOME_THIN - DOME_THICK) * thin * thin)
+}
+
+/// What a cloud of alpha `a` (0..1) passes on of a light behind it (cloud_flash.wesl
+/// `nvf_cloud_flash_silver`, the same arithmetic): 0 in clear sky and through an opaque cloud,
+/// 1 at a third [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn silver(a: f32) -> f32 {
+    6.75 * a * (1.0 - a) * (1.0 - a)
+}
+
+/// The row's glow, as a factor on the flash's light, for a cloud of alpha `a` (0..1) met `d`
+/// along the view ray `dir` (unit), the flash at `at.xyz` from the camera and `at.w` the
+/// inverse of its radius (cloud_flash.wesl `nvf_cloud_flash_shaped`, the same arithmetic and
+/// the account of it): backlit before the flash, lit from inside about it, a lit face beyond
+/// it, each falling off with the ray's miss distance and the depth between. At most
+/// [`CORE_GAIN`] + [`RIM_GAIN`]; with `d` at the ray's nearest point to the flash it is the
+/// glow without the row.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn shaped_gain(a: f32, dir: Vec3, d: f32, at: Vec4) -> f32 {
+    let to = at.truncate();
+    let along = to.dot(dir).max(0.0);
+    let n = (dir * along - to).length() * at.w;
+    let s = (along - d) * at.w;
+    let mu = s / (n * n + s * s + INSIDE_SOFT * INSIDE_SOFT).sqrt();
+    let back = mu.max(0.0) * mu.max(0.0);
+    let front = (-mu).max(0.0) * (-mu).max(0.0);
+    let inside = 1.0 - back - front;
+    let fall = (-(n + DEPTH_FADE * s.abs())).exp();
+    let body = a * (0.4 + 0.6 * a);
+    let lit = back * (BACK_RIM * silver(a) + BACK_CORE * a) + inside * CORE_GAIN * body + front * FRONT_GAIN * a;
+    lit * fall + RIM_GAIN * body
+}
+
 /// The glow a flash adds to a pixel of the far image (cloud_flash.wesl `nvf_cloud_flash_glow`,
 /// the same arithmetic): `alpha` the cloud the ray met (1 - transmittance), `dir` the view ray
-/// (unit), `light` and `at` as [`CloudFlash::resolve`] gives them.
+/// (unit), `dist` the cloud's distance along it (0 or less: unknown), `light` and `at` as
+/// [`CloudFlash::resolve`] gives them (`light.w` [`SHAPED`]: the row's glow, [`shaped_gain`];
+/// 1: the glow as before the row, which does not read `dist`).
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn glow(alpha: f32, dir: Vec3, light: Vec4, at: Vec4) -> Vec3 {
+pub fn glow(alpha: f32, dir: Vec3, dist: f32, light: Vec4, at: Vec4) -> Vec3 {
     let a = alpha.clamp(0.0, 1.0);
     if light.w < 0.5 || a <= 0.0 {
         return Vec3::ZERO;
     }
     let to = at.truncate();
     let along = to.dot(dir).max(0.0);
+    if light.w > SHAPED - 0.5 {
+        let d = if dist > 0.0 { dist } else { along };
+        return light.truncate() * shaped_gain(a, dir, d, at);
+    }
     let near = (dir * along - to).length();
     let body = a * (0.4 + 0.6 * a);
     light.truncate() * body * (CORE_GAIN * (-near * at.w).exp() + RIM_GAIN)
@@ -233,10 +331,12 @@ pub(crate) fn follow_flash(
         flash.set_if_neq(CloudFlash::default());
         return;
     };
-    if !crate::wind_field::advanced() || !(CloudFlash { light, place: Vec3::ZERO }).on() {
+    if !crate::wind_field::advanced() || !(CloudFlash { light, ..default() }).on() {
         flash.set_if_neq(CloudFlash::default());
         return;
     }
+    // The row, read once a frame here: every consumer takes it from the resource.
+    let shaped = crate::weather_options::on(crate::weather_options::Choice::CloudLightning);
     let cam = cam.translation();
     let count = fx.as_deref().map_or(0, |f| f.flashes);
     let top = bolt.as_deref().and_then(|b| b.top_for(count));
@@ -247,7 +347,7 @@ pub(crate) fn follow_flash(
         held.count = Some(count);
         held.bolt = top;
     }
-    flash.set_if_neq(CloudFlash { light, place: held.place });
+    flash.set_if_neq(CloudFlash { light, place: held.place, shaped });
 }
 
 const SHADER: Handle<Shader> = uuid_handle!("3b6f0c2e-9a71-4d58-8e14-c2a75d90f6b3");
@@ -272,12 +372,32 @@ mod tests {
     #[test]
     fn the_shader_has_the_constants_and_the_functions() {
         let wesl = include_str!("cloud_flash.wesl").replace("\r\n", "\n");
-        for (name, v) in [("CLOUD_FLASH_CORE", CORE_GAIN), ("CLOUD_FLASH_RIM", RIM_GAIN), ("CLOUD_FLASH_DOME_FLOOR", DOME_FLOOR), ("CLOUD_FLASH_DOME_PEAK", DOME_PEAK), ("CLOUD_FLASH_DOME_SPREAD", DOME_SPREAD), ("CLOUD_FLASH_DOME_ON", DOME_ON)] {
+        for (name, v) in [
+            ("CLOUD_FLASH_CORE", CORE_GAIN),
+            ("CLOUD_FLASH_RIM", RIM_GAIN),
+            ("CLOUD_FLASH_DOME_FLOOR", DOME_FLOOR),
+            ("CLOUD_FLASH_DOME_PEAK", DOME_PEAK),
+            ("CLOUD_FLASH_DOME_SPREAD", DOME_SPREAD),
+            ("CLOUD_FLASH_DOME_ON", DOME_ON),
+            ("CLOUD_FLASH_SHAPED", SHAPED),
+            ("CLOUD_FLASH_BACK_RIM", BACK_RIM),
+            ("CLOUD_FLASH_BACK_CORE", BACK_CORE),
+            ("CLOUD_FLASH_FRONT", FRONT_GAIN),
+            ("CLOUD_FLASH_DEPTH", DEPTH_FADE),
+            ("CLOUD_FLASH_SOFT", INSIDE_SOFT),
+            ("CLOUD_FLASH_DOME_SHAPED", DOME_SHAPED),
+            ("CLOUD_FLASH_DOME_THIN", DOME_THIN),
+            ("CLOUD_FLASH_DOME_THICK", DOME_THICK),
+        ] {
             let line = wesl.lines().find(|l| l.starts_with(&format!("const {name}: f32 = "))).unwrap_or_else(|| panic!("{name}"));
             let value: f32 = line.rsplit(' ').next().and_then(|t| t.trim_end_matches(';').parse().ok()).unwrap_or_else(|| panic!("{line}"));
             assert_eq!(value, v, "{name}");
         }
         assert!(wesl.contains("fn nvf_cloud_flash_glow(") && wesl.contains("fn nvf_cloud_flash_dome("));
+        assert!(wesl.contains("fn nvf_cloud_flash_shaped(") && wesl.contains("fn nvf_cloud_flash_silver("));
+        // The resolve passes the cloud's distance, the layers their alpha.
+        assert!(include_str!("medium_resolve.wesl").contains("nvf_cloud_flash_glow(light, dir, dist, resolve.flash, resolve.flash_at)"));
+        assert!(include_str!("sky.wesl").contains("sky.preset.zw, c.a);"));
         assert!(!wesl.contains("@group") && !wesl.contains("@binding"), "a helper module: no bindings");
         // The resolve adds it only where this side says it does.
         assert_eq!(include_str!("medium_resolve.wesl").contains("nvf_cloud_flash_glow("), RESOLVE_WIRED);
@@ -325,7 +445,7 @@ mod tests {
         assert_eq!(flash_place(3, 7, cam, base, Some(top)), top + Vec3::Y * ABOVE_BOLT);
         assert_eq!(flash_place(3, 7, cam, base, Some(Vec3::NAN)), strike_place(3, 7, cam, base), "a top that is no number");
         // The dome's lobe follows the bolt's direction.
-        let on = CloudFlash { light: Vec3::ONE, place: flash_place(3, 7, cam, base, Some(top)) };
+        let on = CloudFlash { light: Vec3::ONE, place: flash_place(3, 7, cam, base, Some(top)), shaped: false };
         let (x, w) = dome_code(Some(&on), cam);
         let to = (on.place - cam).normalize();
         assert!((x - to.x).abs() < 1e-6 && (w - DOME_ON - to.z).abs() < 1e-6);
@@ -353,9 +473,17 @@ mod tests {
         assert_eq!(dome_code(Some(&off), Vec3::ZERO), (0.0, 0.0));
         assert_eq!(dome_code(None, Vec3::ZERO), (0.0, 0.0));
         let cam = Vec3::new(10.0, 200.0, -30.0);
-        let on = CloudFlash { light: Vec3::new(0.8, 0.85, 1.0), place: cam + Vec3::new(30_000.0, 20_000.0, 0.0) };
+        let on = CloudFlash { light: Vec3::new(0.8, 0.85, 1.0), place: cam + Vec3::new(30_000.0, 20_000.0, 0.0), shaped: false };
         let (light, at) = on.resolve(cam);
         assert_eq!(light.w, 1.0);
+        // Without the row the cloud's distance is not read: any gives the same glow.
+        let glow = |alpha: f32, dir: Vec3, light: Vec4, at: Vec4| {
+            let g = super::glow(alpha, dir, 20_000.0, light, at);
+            for dist in [-1.0, 0.0, 1.0, 300_000.0] {
+                assert_eq!(super::glow(alpha, dir, dist, light, at), g, "{dist}");
+            }
+            g
+        };
         assert_eq!(glow(0.0, Vec3::X, light, at), Vec3::ZERO, "clear sky");
         assert_eq!(glow(1.0, Vec3::X, Vec4::ZERO, Vec4::ZERO), Vec3::ZERO, "no flash");
         let toward = (on.place - cam).normalize();
@@ -377,6 +505,122 @@ mod tests {
         // Below the horizon the layers have no lobe.
         let low = CloudFlash { place: cam + Vec3::new(30_000.0, -500.0, 0.0), ..on };
         assert_eq!(dome_code(Some(&low), cam), (0.0, 0.0));
+    }
+
+    /// The "Lightning inside clouds" row off: the resolve's code, the dome's code and the
+    /// archetype's place are what they were before the row. On: their own codes, the same place
+    /// everywhere, and the two dome codes cannot be mistaken for each other.
+    #[test]
+    fn the_row_has_its_own_codes_and_off_is_as_before() {
+        let cam = Vec3::new(10.0, 200.0, -30.0);
+        let off = CloudFlash { light: Vec3::new(0.8, 0.85, 1.0), place: cam + Vec3::new(30_000.0, 20_000.0, -9_000.0), shaped: false };
+        let on = CloudFlash { shaped: true, ..off };
+        let to = (off.place - cam).normalize();
+        assert_eq!(off.resolve(cam), (off.light.extend(1.0), (off.place - cam).extend(1.0 / STRIKE_RADIUS)));
+        assert_eq!(on.resolve(cam), (off.light.extend(SHAPED), (off.place - cam).extend(1.0 / STRIKE_RADIUS)));
+        let (plain_code, shaped_code) = (dome_code(Some(&off), cam), dome_code(Some(&on), cam));
+        assert!((plain_code.0 - to.x).abs() < 1e-6 && (plain_code.1 - DOME_ON - to.z).abs() < 1e-6, "{plain_code:?}");
+        assert!((shaped_code.0 - to.x).abs() < 1e-6 && (shaped_code.1 - DOME_SHAPED - to.z).abs() < 1e-6, "{shaped_code:?}");
+        // A direction's z is within -1..1: the shader's thresholds part off, on and shaped.
+        let (is_on, is_shaped) = (|w: f32| w >= DOME_ON - 1.5, |w: f32| w > 0.5 * (DOME_ON + DOME_SHAPED));
+        assert!(!is_on(dome_code(None, cam).1));
+        for z in [-1.0f32, 0.0, 1.0] {
+            assert!(is_on(z + DOME_ON) && !is_shaped(z + DOME_ON) && is_on(z + DOME_SHAPED) && is_shaped(z + DOME_SHAPED), "{z}");
+        }
+        let (plain_w, shaped_w) = (off.resolve(cam).0.w, on.resolve(cam).0.w);
+        assert!((0.5..=SHAPED - 0.5).contains(&plain_w) && shaped_w > SHAPED - 0.5, "{plain_w} {shaped_w}");
+        assert_eq!(off.shared_place(false), None, "row off: the archetype's own place");
+        assert_eq!(on.shared_place(false), Some(on.place));
+        assert_eq!(on.shared_place(true), None, "the lab's forced flash keeps its place");
+        assert_eq!(CloudFlash { shaped: true, ..default() }.shared_place(false), None, "no flash");
+        assert_eq!(CloudFlash { shaped: true, ..default() }.resolve(cam), (Vec4::ZERO, Vec4::ZERO));
+    }
+
+    /// The row's glow: a cloud before the flash is backlit (thin parts brighter than a thick
+    /// core), one about it glows from inside (brightest), one beyond it shows a lit face that
+    /// grows with its alpha; a cloud of unknown distance takes the glow without the row; the
+    /// factor is finite, never negative, never above the old peak, and has no step along the ray.
+    #[test]
+    fn the_rows_glow_tells_backlit_inside_and_lit_face_apart() {
+        let to = Vec3::new(80_000.0, 60_000.0, 0.0);
+        let along = to.length();
+        let toward = to / along;
+        let at = to.extend(1.0 / STRIKE_RADIUS);
+        let (plain, shaped) = (Vec4::new(0.8, 0.85, 1.0, 1.0), Vec4::new(0.8, 0.85, 1.0, SHAPED));
+        let peak = CORE_GAIN + RIM_GAIN;
+        // Unknown distance, or the cloud at the ray's nearest point to the flash: as without the row.
+        for dir in [toward, Quat::from_rotation_y(0.4) * toward, -toward, Vec3::Y] {
+            for a in [0.05, 0.3, 0.7, 1.0] {
+                let old = glow(a, dir, 50_000.0, plain, at);
+                for dist in [-1.0, 0.0, to.dot(dir).max(0.0)] {
+                    let new = glow(a, dir, dist, shaped, at);
+                    assert!((new - old).abs().max_element() < 1e-5, "{dir} {a} {dist}: {new} against {old}");
+                }
+            }
+        }
+        assert_eq!(glow(0.0, toward, 10_000.0, shaped, at), Vec3::ZERO, "clear sky");
+        // Backlit, two radii before the flash: the rim outshines the core, which is not black.
+        let before = along - 2.0 * STRIKE_RADIUS;
+        let (thin, thick) = (shaped_gain(0.3, toward, before, at), shaped_gain(1.0, toward, before, at));
+        assert!(thin > 1.5 * thick && thick > RIM_GAIN, "{thin} {thick}");
+        // Inside: the whole old peak at the flash, more than a cloud far before or beyond it.
+        let inside = shaped_gain(1.0, toward, along, at);
+        assert!((inside - peak).abs() < 1e-5, "{inside}");
+        let beyond = along + 2.0 * STRIKE_RADIUS;
+        for far in [before, beyond, along + 6.0 * STRIKE_RADIUS, 1.0] {
+            assert!(shaped_gain(1.0, toward, far, at) < 0.6 * inside, "{far}");
+        }
+        // Beyond: the face grows with the alpha, and is brighter than a backlit core as far before.
+        let face = shaped_gain(1.0, toward, beyond, at);
+        assert!(shaped_gain(0.3, toward, beyond, at) < face && face > thick, "{face} {thick}");
+        // A ray that misses the flash by more gets less, whatever the case.
+        for d in [before, along, beyond] {
+            assert!(shaped_gain(0.6, Quat::from_rotation_y(0.5) * toward, d, at) < shaped_gain(0.6, toward, d, at), "{d}");
+        }
+        // Finite and bounded everywhere, zero alpha and zero distance included.
+        for at in [at, Vec4::new(0.0, 0.0, 0.0, 1.0 / STRIKE_RADIUS), (-to).extend(1.0 / STRIKE_RADIUS), to.extend(0.0)] {
+            for k in 0..60 {
+                let dir = Quat::from_rotation_y(k as f32 * 0.37) * Quat::from_rotation_z(k as f32 * 0.11) * Vec3::X;
+                for a in [0.0, 1e-6, 0.2, 1.0 / 3.0, 0.5, 0.999, 1.0] {
+                    for d in [0.0, 1e-3, 1.0, 20_000.0, along, 400_000.0, 1e9] {
+                        let g = shaped_gain(a, dir, d, at);
+                        assert!(g.is_finite() && (0.0..=peak + 1e-5).contains(&g), "{at} {dir} {a} {d}: {g}");
+                        assert!(glow(a, dir, d, shaped, at).is_finite());
+                    }
+                }
+            }
+        }
+        // No step as the cloud moves along the ray through the flash.
+        let mut last = shaped_gain(0.8, toward, 250.0, at);
+        for i in 2..1200 {
+            let g = shaped_gain(0.8, toward, i as f32 * 250.0, at);
+            assert!((g - last).abs() < 0.05, "{i}: {last} -> {g}");
+            last = g;
+        }
+        assert!((silver(1.0 / 3.0) - 1.0).abs() < 1e-5 && silver(0.0) == 0.0 && silver(1.0) == 0.0);
+    }
+
+    /// The dome layers with the row: about the place a thin part of a layer takes more of the
+    /// flash than an opaque one, away from it the floor is the old one, and what reaches the
+    /// screen (the blend's alpha times the gain) stays under the old peak.
+    #[test]
+    fn the_dome_layers_pass_the_flash_through_their_thin_parts() {
+        let to = Vec3::new(0.6, 0.64, 0.48).normalize();
+        assert!(dome_gain_shaped(to, to, 0.1) > dome_gain_shaped(to, to, 0.6) && dome_gain_shaped(to, to, 0.6) > dome_gain_shaped(to, to, 1.0));
+        assert!((dome_gain_shaped(to, to, 0.0) - (DOME_FLOOR + (DOME_PEAK - DOME_FLOOR) * DOME_THIN)).abs() < 1e-5);
+        assert!((dome_gain_shaped(to, to, 1.0) - (DOME_FLOOR + (DOME_PEAK - DOME_FLOOR) * DOME_THICK)).abs() < 1e-5);
+        assert!(dome_gain_shaped(to, to, 1.0) < dome_gain(to, to), "an opaque part hides the flash behind it");
+        for alpha in [0.0, 0.3, 1.0, -2.0, 7.0] {
+            assert!((dome_gain_shaped(-to, to, alpha) - dome_gain(-to, to)).abs() < 1e-3, "{alpha}: the floor away from the place");
+        }
+        for k in 0..100 {
+            let dir = Quat::from_rotation_y(k as f32 * 0.07) * Quat::from_rotation_x(k as f32 * 0.03) * Vec3::X;
+            for i in 0..=20 {
+                let alpha = i as f32 / 20.0;
+                let g = dome_gain_shaped(dir, to, alpha);
+                assert!(g.is_finite() && g >= DOME_FLOOR - 1e-6 && alpha * g <= DOME_PEAK, "{dir} {alpha}: {g}");
+            }
+        }
     }
 
     /// Without the resolve wired, or with Advanced weather off, the march keeps its flash.

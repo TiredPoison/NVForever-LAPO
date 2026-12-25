@@ -42,6 +42,7 @@ struct MediumResolve {
     // source's range); z, w unused.
     pattern: vec4<f32>,
     // The lightning flash in the clouds and its place from the camera (cloud_flash.rs); 0 off.
+    // flash.w: 1 on, 2 on with the "Lightning inside clouds" row (backlit, interior, lit face).
     flash: vec4<f32>,
     flash_at: vec4<f32>,
 }
@@ -443,7 +444,9 @@ fn medium_resolve(in: FullscreenVertexOutput) -> ResolveOutput {
         }
     } else {
         // After the history is written (out.light), so a flash leaves no trace in it.
-        out.published = light + vec4<f32>(nvf_cloud_flash_glow(light, dir, resolve.flash, resolve.flash_at), 0.0);
+        // `dist`: where along the ray the cloud is, against the flash (in front of it, about it
+        // or behind it: cloud_flash.wesl; read only with the "Lightning inside clouds" row).
+        out.published = light + vec4<f32>(nvf_cloud_flash_glow(light, dir, dist, resolve.flash, resolve.flash_at), 0.0);
     }
     return out;
 }

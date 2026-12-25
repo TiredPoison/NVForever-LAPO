@@ -396,7 +396,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // dome and a sky with no placed flash take it flat.
         var flash_glow = sky.glow.rgb;
         if sky.params.w > 0.5 && sky.params.w < 1.5 {
-            flash_glow *= nvf_cloud_flash_dome(normalize(in.world_position.xyz - view.world_position.xyz), sky.preset.zw);
+            // The layer's alpha shapes it with the "Lightning inside clouds" row only (thin edges
+            // pass the flash on, thick parts hide it).
+            flash_glow *= nvf_cloud_flash_dome(normalize(in.world_position.xyz - view.world_position.xyz), sky.preset.zw, c.a);
         }
         if sky.params.w > 0.5 && sky.params.w < 1.5 && (sky.preset.x != 1.0 || sky.preset.y != 1.0) {
             // The cloud layers (daylight on, glare only) follow a visual preset's sky brightness
