@@ -49,6 +49,12 @@
 //!   editor ID, any case, in the loaded sound forms, after every plugin's overrides), so a mod that
 //!   replaces the footstep sounds replaces this layer with them; only the dry-ground fallback that
 //!   list ends with is left out (no wading sound: no layer).
+//! - **The volume row** (Weather audio volume, `weather_options::audio_volume`): the player's share
+//!   for the weather's sounds multiplies the rain and wind loops' shares after the mix
+//!   ([`with_volume`]), so a neutral mix under a lowered row still asks for the row's share. At
+//!   full, and always with Advanced weather off, the shares are the mix's own, bit for bit. The
+//!   wading footstep layer is a footstep and is not scaled. [`one_shot_gain`] gives weather_fx.rs
+//!   the same share for the one-shot it plays itself.
 //! - **Off, reset**: Advanced weather off or the aid off: every share this module set is taken away
 //!   once (the loops at their full level again), and from the next frame on the system returns at its
 //!   first test, before any query or cover work. Indoors: the same cleanup; the
@@ -350,6 +356,40 @@ fn loop_shares<'a>(sounds: impl Iterator<Item = &'a WeatherSound>, m: &WeatherMi
     out
 }
 
+/// The Weather audio volume row's share as a factor: held to 0..1, a value not a number counting
+/// as full (as `weather_options::set_audio_volume` stores it).
+fn volume_share(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// The shares `want` under the Weather audio volume row (`weather_options::audio_volume`): each
+/// share asked for times the row's. Outside the mix: the mix decides what the place does to a
+/// loop, the row how loud the weather is beside the other sounds. At full (and with Advanced
+/// weather off the row's share is 1 exactly) `want` comes back as it is, bit for bit, so the loops
+/// are then what they were before the row.
+fn with_volume(mut want: [Option<(FormId, f32)>; OWN_MOST], volume: f32) -> [Option<(FormId, f32)>; OWN_MOST] {
+    let volume = volume_share(volume);
+    if volume >= 1.0 {
+        return want;
+    }
+    for (_, share) in want.iter_mut().flatten() {
+        *share = unit(*share) * volume;
+    }
+    want
+}
+
+/// How a weather one-shot at the listener is played under the Weather audio volume row: `None` at
+/// full (the plain one-shot, as before the row), else the gain of a [`ScaledSound`] (0 silent).
+/// For weather_fx.rs, which owns the one-shot, its choice and its timing; nothing here plays it.
+pub fn one_shot_gain(volume: f32) -> Option<f32> {
+    let volume = volume_share(volume);
+    (volume < 1.0).then_some(volume)
+}
+
 /// `want` into the loops' shares `map`: a share that is no share (about 1) or no longer asked for is
 /// taken away, one moved by [`WRITE_STEP`] is written; `owned` holds the keys this module wrote, the
 /// only ones it ever takes away. Whether `map` changed.
@@ -607,7 +647,8 @@ fn update_weather_audio(
 
     // The weather's own loops: the shown weather's and, in a change, the one going.
     if let (Some(mut scale), Some(s)) = (scale, sky) {
-        let want = loop_shares(s.weather.sounds.iter().chain(s.prev.iter().flat_map(|p| p.sounds.iter())), &m);
+        // The row's volume over the mix's shares (1 exactly at full: the shares as they are).
+        let want = with_volume(loop_shares(s.weather.sounds.iter().chain(s.prev.iter().flat_map(|p| p.sounds.iter())), &m), crate::weather_options::audio_volume());
         if apply_shares(&mut scale.bypass_change_detection().0, &mut track.owned, &want) {
             scale.set_changed();
         }
@@ -918,6 +959,51 @@ mod tests {
         assert!(apply_shares(&mut map, &mut owned, &[None; OWN_MOST]));
         assert_eq!(map.len(), 1);
         assert!(owned.iter().all(Option::is_none));
+    }
+
+    /// The Weather audio volume row over the loops' shares: full leaves them bit for bit, 0
+    /// silences, between them a straight line, and a value not a number counts as full.
+    #[test]
+    fn the_volume_row_scales_the_shares_outside_the_mix() {
+        let rain = WeatherSound { sound: 0x10, kind: WeatherSoundKind::Precipitation };
+        let wind = WeatherSound { sound: 0x20, kind: WeatherSoundKind::Wind };
+        let m = WeatherMix { rain_gain: 0.4, wind_gain: 0.9, ..WeatherMix::NEUTRAL };
+        let want = loop_shares([rain, wind].iter(), &m);
+        let bits = |w: &[Option<(FormId, f32)>; OWN_MOST]| (*w).map(|o| o.map(|(k, v)| (k, v.to_bits())));
+        let shares = |w: &[Option<(FormId, f32)>; OWN_MOST]| w.iter().flatten().map(|(_, v)| *v).collect::<Vec<f32>>();
+        // Full, over full and not a number: untouched.
+        for full in [1.0, 7.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(bits(&with_volume(want, full)), bits(&want), "{full}");
+            assert_eq!(one_shot_gain(full), None, "{full}: the plain one-shot");
+        }
+        // A share over 1 or not a number is not tidied at full either.
+        let odd = [Some((FormId(0x10), 1.5)), Some((FormId(0x20), f32::NAN)), None, None, None, None, None, None];
+        assert_eq!(bits(&with_volume(odd, 1.0)), bits(&odd));
+        // Silent at 0 (and under it).
+        for none in [0.0, -3.0] {
+            assert_eq!(shares(&with_volume(want, none)), [0.0, 0.0], "{none}");
+            assert_eq!(one_shot_gain(none), Some(0.0), "{none}");
+        }
+        // Between: a straight line, the same keys in the same places.
+        for k in 1..20 {
+            let v = k as f32 * 0.05;
+            let got = with_volume(want, v);
+            assert_eq!(got.map(|o| o.map(|(id, _)| id)), want.map(|o| o.map(|(id, _)| id)));
+            let got = shares(&got);
+            assert!((got[0] - 0.4 * v).abs() < 1e-6 && (got[1] - 0.9 * v).abs() < 1e-6, "{v}: {got:?}");
+            assert_eq!(one_shot_gain(v), Some(v));
+        }
+        // A neutral mix asks for no share at full, and for the row's under it.
+        let neutral = loop_shares([rain, wind].iter(), &WeatherMix::NEUTRAL);
+        let mut map = HashMap::new();
+        let mut owned = [None; OWN_MOST];
+        assert!(!apply_shares(&mut map, &mut owned, &with_volume(neutral, 1.0)));
+        assert!(map.is_empty());
+        assert!(apply_shares(&mut map, &mut owned, &with_volume(neutral, 0.5)));
+        assert_eq!((map.get(&FormId(0x10)), map.get(&FormId(0x20))), (Some(&0.5), Some(&0.5)));
+        // Back to full: the keys go, the loops at their own level again.
+        assert!(apply_shares(&mut map, &mut owned, &with_volume(neutral, 1.0)));
+        assert!(map.is_empty() && owned.iter().all(Option::is_none));
     }
 
     #[test]

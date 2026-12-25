@@ -35,7 +35,7 @@ use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_world::sky::{srgb_to_linear, Weather, WeatherSound, WeatherSoundKind};
 use nvf_assets::model::ModelCtx;
-use nvf_play::sfx::{LoopSound, PlaySound, Sfx};
+use nvf_play::sfx::{LoopSound, PlaySound, ScaledSound, Sfx};
 
 /// The mean wait between flashes at lightning frequency 255 and at 1, real seconds
 /// [hypothesis: the byte's scale is not documented; higher is read as more often].
@@ -311,6 +311,8 @@ pub(crate) fn weather_fx(
     mut models: ModelCtx,
     mut loops: MessageWriter<LoopSound>,
     mut plays: MessageWriter<PlaySound>,
+    // The thunder under the Weather audio volume row (registered by sfx.rs and weather_audio.rs).
+    mut quieter: MessageWriter<ScaledSound>,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
     location: Option<Res<nvf_play::Location>>,
 ) {
@@ -462,8 +464,19 @@ pub(crate) fn weather_fx(
         }
         !done
     });
+    // The Weather audio volume row (weather_options.rs): at full, and always with Advanced weather
+    // off, the plain one-shot as ever; under it the same sound at the listener, its loudness
+    // times the row's share.
+    let share = crate::weather_audio::one_shot_gain(crate::weather_options::audio_volume());
     for (id, _) in due {
-        plays.write(PlaySound { sound: FormId(id), at: None });
+        match share {
+            None => {
+                plays.write(PlaySound { sound: FormId(id), at: None });
+            }
+            Some(gain) => {
+                quieter.write(ScaledSound { sound: FormId(id), at: None, gain });
+            }
+        }
         info!("weather fx: thunder {} after the flash", sound_name(sfx, id));
     }
     let mut light = match &mut fx.flash {
