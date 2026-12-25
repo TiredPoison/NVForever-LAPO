@@ -33,6 +33,16 @@
 //!   player_body.rs puts on the first-person weapon's and arms' shapes, and from the material: no
 //!   tag on glass, lenses, reticles, the Pip-Boy's screen, glare, glows and needle, unlit, blended,
 //!   refracting or wholly glowing shapes ([`kind_for`]).
+//! - **The screen's glass** (weather_options.rs row `pipboy-droplets`, [`screen_glass`]): before the
+//!   row the Pip-Boy's screen stayed as it was in any rain (it is drawn unlit, so a film, a
+//!   roughness or a normal would not show on it, and it carries no tag). With the row on, the
+//!   Pip-Boy's own drops are also published for its glass (`NvfGear::screen`: x the drops, y the
+//!   runs, which start from [`SCREEN_RUN_FROM`] of the drops, sooner than on the casing), and
+//!   the screen's shader (nif_material.wesl under `PIPBOY_SCREEN`, gear_wet.wesl
+//!   `nvf_gear_screen`) lays drops and running beads on the picture's coordinates: the picture
+//!   is read a little aside under each, as through a lens, with a darker rim and a glint. No
+//!   store, timer or system of its own; the row off, zeros, and the shader's test skips it
+//!   [design: an NVForever approximation].
 //! - **Not the body**: the third-person body, NPCs, companions and creatures are actor_wet.rs's;
 //!   a shape with a [`GearPart`] is never one of its shapes and the first-person pipelines never
 //!   take its shader def, so nothing is wet twice.
@@ -50,6 +60,9 @@
 //! (`tag_parts`); with Advanced weather off, one test and nothing written while dry. On the
 //! GPU, in the first-person main pass only: one tag read and a compare per pixel while dry; while
 //! wet, on the gear's pixels, five small integer hashes and some arithmetic; no texture reads.
+//! The screen's glass: one more uniform test a screen pixel while its two amounts are 0; with
+//! water on it, eight small integer hashes and some arithmetic on the screen's pixels, and the
+//! picture's own nine reads at a moved place (none added).
 
 use crate::fly::FlyCam;
 use crate::pipboy_arm::PipBoyPart;
@@ -97,6 +110,10 @@ pub const DROP_WRAP: f64 = 256.0;
 pub const STREAK_WRAP: f64 = 64.0;
 /// Streaks run this fast, against full rain, with the rain stopped and water still on [design].
 pub const STREAK_IDLE: f32 = 0.35;
+/// On the screen's glass beads start running once the Pip-Boy's drops pass this, and all run by
+/// the time the drops are whole [design: smooth glass sheds water sooner than the casing, whose
+/// beads wait for gear_wet.wesl `NVF_GEAR_RUN_FROM`].
+pub const SCREEN_RUN_FROM: f32 = 0.2;
 /// The high half of a gear part's mesh tag (gear_wet.wesl `NVF_GEAR_TAG_BASE`); the low half is
 /// its [`Kind`].
 pub const TAG_BASE: u32 = 0x4757_0000;
@@ -298,6 +315,18 @@ pub fn exposed(rate: f32, e: Exposure) -> (f32, bool) {
     (reaching(rate, e), e.known() >= 1.0 && e.measured < 0.5)
 }
 
+/// What the Pip-Boy's screen glass gets (`NvfGear::screen`; gear_wet.wesl `nvf_gear_screen`) from
+/// the Pip-Boy's own store `pipboy`, the Droplets on the Pip-Boy screen row `on`: x its drops, y
+/// its runs (0 up to [`SCREEN_RUN_FROM`] of the drops, 1 with the drops whole), z and w unused.
+/// The row off: zeros, and the screen's shader skips it at its first test.
+pub fn screen_glass(pipboy: Store, on: bool) -> Vec4 {
+    if !on {
+        return Vec4::ZERO;
+    }
+    let drops = unit(pipboy.drops);
+    Vec4::new(drops, unit((drops - SCREEN_RUN_FROM) / (1.0 - SCREEN_RUN_FROM)), 0.0, 0.0)
+}
+
 /// What the gear is out in this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Weather {
@@ -395,8 +424,14 @@ impl GearWet {
         );
     }
 
-    /// What the shaders get, the weapon model `shown` in the hand (form id).
+    /// What the shaders get, the weapon model `shown` in the hand (form id); the screen's glass
+    /// by the Droplets on the Pip-Boy screen row as it is now (weather_options.rs).
     pub fn published(&self, shown: Option<u32>, aid: Aid) -> NvfGear {
+        self.published_with(shown, aid, crate::weather_options::on(crate::weather_options::Choice::PipboyDroplets))
+    }
+
+    /// [`Self::published`] with the Droplets on the Pip-Boy screen row given (`glass`).
+    pub fn published_with(&self, shown: Option<u32>, aid: Aid, glass: bool) -> NvfGear {
         let (weapon, pipboy) = match aid {
             Aid::Held(v) => {
                 let v = unit(v);
@@ -407,7 +442,7 @@ impl GearWet {
         NvfGear {
             wet: Vec4::new(weapon.film, weapon.drops, pipboy.film, pipboy.drops),
             clock: Vec4::new(self.clocks.0 as f32, self.clocks.1 as f32, pipboy.film * SKIN_SHARE, 0.0),
-            screen: Vec4::ZERO,
+            screen: screen_glass(pipboy, glass),
         }
     }
 }
@@ -873,17 +908,64 @@ mod tests {
     fn a_respawned_model_keeps_its_wetness_and_reset_or_off_dries_all() {
         let mut g = GearWet::default();
         run_gear(&mut g, Some(A), RAIN, 30.0);
-        let with = g.published(Some(A), Aid::None);
+        // (The screen's row given, not read from the process: the whole vectors are compared.)
+        let with = g.published_with(Some(A), Aid::None, true);
         // The model is spawned again (a reload, a mod, a view switch): a frame without it shown.
         let none = g.published(None, Aid::None);
         assert_eq!((none.wet.x, none.wet.y), (0.0, 0.0), "no weapon drawn: nothing for one");
-        assert_eq!(g.published(Some(A), Aid::None), with, "the same form, the same water");
+        assert_eq!(g.published_with(Some(A), Aid::None, true), with, "the same form, the same water");
         assert!(with.wet.x > 0.5 && with.wet.z > 0.4 && with.clock.z > 0.0);
         assert!((with.clock.z - with.wet.z * SKIN_SHARE).abs() < 1e-6);
         g.clear();
         assert!(g.is_dry());
         let dry = g.published(Some(A), Aid::None);
         assert_eq!((dry.wet, dry.clock.z), (Vec4::ZERO, 0.0), "dry: the shader's test leaves every pixel as it was");
+    }
+
+    /// The screen's glass: nothing with the row off (the shader's test skips it), the Pip-Boy's
+    /// own drops with it on, beads running sooner than on the casing; no store of its own, and
+    /// the rest of what is published is the same either way.
+    #[test]
+    fn the_screen_glass_takes_the_pipboys_drops_only_with_its_row_on() {
+        for drops in [0.0f32, 0.1, 0.5, 1.0] {
+            assert_eq!(screen_glass(Store { film: 1.0, drops }, false), Vec4::ZERO, "{drops}: the row off");
+        }
+        assert_eq!(screen_glass(Store::DRY, true), Vec4::ZERO, "dry: skipped too");
+        assert_eq!(screen_glass(Store { film: 1.0, drops: 0.0 }, true), Vec4::ZERO, "a film alone does not show on the glass");
+        let low = screen_glass(Store { film: 0.0, drops: SCREEN_RUN_FROM * 0.5 }, true);
+        assert_eq!((low.x, low.y), (SCREEN_RUN_FROM * 0.5, 0.0), "few drops: none runs yet");
+        let mid = screen_glass(Store { film: 0.0, drops: 0.6 }, true);
+        assert!((mid.x - 0.6).abs() < 1e-6 && (mid.y - 0.5).abs() < 1e-6, "{mid:?}");
+        assert_eq!(screen_glass(Store::FULL, true), Vec4::new(1.0, 1.0, 0.0, 0.0));
+        let wild = screen_glass(Store { film: f32::NAN, drops: f32::NAN }, true);
+        assert_eq!(wild, Vec4::ZERO, "no number: nothing");
+        assert_eq!(screen_glass(Store { film: 0.0, drops: 7.0 }, true), Vec4::new(1.0, 1.0, 0.0, 0.0));
+        const { assert!(SCREEN_RUN_FROM > 0.0 && SCREEN_RUN_FROM < runs::RUN_FROM) };
+        // Published: the Pip-Boy's store, the aid's value where held; all else the same.
+        let mut g = GearWet::default();
+        run_gear(&mut g, Some(A), RAIN, 30.0);
+        let (off, on) = (g.published_with(Some(A), Aid::None, false), g.published_with(Some(A), Aid::None, true));
+        assert_eq!(off.screen, Vec4::ZERO);
+        assert_eq!(on.screen, screen_glass(g.pipboy, true));
+        assert!(on.screen.x > 0.7 && on.screen.y > 0.5 && on.screen.x == on.wet.w, "{:?}", on.screen);
+        assert_eq!((off.wet, off.clock), (on.wet, on.clock), "nothing else changes with the row");
+        assert_eq!(g.published_with(None, Aid::Held(0.4), true).screen.x, 0.4);
+        assert_eq!(GearWet::default().published_with(None, Aid::None, true), NvfGear::default(), "dry: the default, as off");
+        // The shader's side: one uniform test, the picture read once at the moved place, the red
+        // ceiling and the grade's mark untouched, the screen still without a tag.
+        let source = include_str!("gear_wet.wesl");
+        assert!(source.contains("fn nvf_gear_screen(t: NvfGearUv, canvas: vec2<f32>, texels: vec2<f32>, amounts: vec2<f32>, clocks: vec4<f32>) -> NvfGearGlass {"));
+        assert!(source.contains("let run_amount = select(0.0, mix(NVF_GEAR_RUN_FROM, 1.0, runs), runs > 0.0);"), "the runs' amount over the gear's own range");
+        assert!(source.contains("return NvfGearGlass(-lens / per_uv, water, rim, glint);"), "bent toward the water's middle");
+        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        assert_eq!(nif.matches("if globals.nvf_gear_screen.x + globals.nvf_gear_screen.y > 0.0 {").count(), 2, "the frame's derivatives and the hook: the same uniform test");
+        assert_eq!(nif.matches("pipboy_picture(in.instance_index, ").count(), 1, "one read of the picture, moved, never a second");
+        assert!(nif.contains("var picture = pipboy_picture(in.instance_index, screen_at, screen_dx, screen_dy, surface.pipboy_a, surface.pipboy_b, in.position.xy);"));
+        assert!(nif.contains("screen_at = clamp(screen_uv + screen_glass.bend, min(screen_uv, vec2(0.0)), max(screen_uv, glass_canvas));"), "held inside the canvas");
+        assert!(nif.contains("@if(PIPBOY_SCREEN) out.color.r = min(out.color.r, 0.67);") && nif.contains("@if(PIPBOY_SCREEN) out.color.a = 0.25;"), "the ceiling and the mark stay");
+        let globals = include_str!("../../vendor/bevy_render/src/globals.wesl");
+        assert!(globals.contains("nvf_gear_screen: vec4<f32>,"));
+        assert_eq!(kind_for(GearPart::PipBoy, None, Some(PipBoyPart::Screen), &material(|_| {})), None, "the screen takes no film: no tag");
     }
 
     /// The first frame's water is less than what counts as gone: it has to add up all the same, in
@@ -1230,8 +1312,9 @@ mod tests {
     }
 
     /// nif_material.wesl composes and validates with the gear's def (bindless or not, with texture
-    /// coordinates or without), and without it is declaration for declaration the shader with the
-    /// gear's lines taken out, first person or not: nothing else is drawn differently.
+    /// coordinates or without, the Pip-Boy's screen or another shape), and without it is
+    /// declaration for declaration the shader with the gear's lines taken out, first person or
+    /// not: nothing else is drawn differently, the screen's picture included.
     #[test]
     fn the_nif_shader_composes_with_the_gear_and_is_unchanged_without_it() {
         use crate::mesh_blend_shader_tests::{compose, declaration_difference, declarations, nif_defs, sources, vendored_modules};
@@ -1250,7 +1333,7 @@ mod tests {
         before.iter_mut().find(|(p, _)| p == entry).unwrap().1 = stripped;
         for bindless in [false, true] {
             for uvs in [true, false] {
-                for first_person in [false, true] {
+                for (first_person, screen) in [(false, false), (true, false), (false, true), (true, true)] {
                     let mut base = nif_defs(bindless, false, false, false, HeightLayout::STORED);
                     if !uvs {
                         base.retain(|d| *d != ShaderDefVal::from("VERTEX_UVS_A"));
@@ -1258,7 +1341,12 @@ mod tests {
                     if first_person {
                         base.push("FIRST_PERSON_DEPTH".into());
                     }
-                    let key = format!("bindless={bindless} uvs={uvs} first_person={first_person}");
+                    // The Pip-Boy's screen (nif_material.rs gives its main pass the def): its
+                    // glass's drops are the gear's lines too.
+                    if screen {
+                        base.push("PIPBOY_SCREEN".into());
+                    }
+                    let key = format!("bindless={bindless} uvs={uvs} first_person={first_person} screen={screen}");
                     let off = declarations(&compose(&modules, entry, &base));
                     if let Some(d) = declaration_difference(&off, &declarations(&compose(&before, entry, &base))) {
                         panic!("{key}: without the def the shader is not the one without the gear; {d}");

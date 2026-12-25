@@ -114,6 +114,7 @@ import bevy_pbr::{
 // pass (nif_material.rs `GEAR_WET_DEF`).
 @if(NVF_GEAR_WET && !PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::{get_tag, get_local_from_world};
 @if(NVF_GEAR_WET && !PREPASS_PIPELINE) import nvforever::gear_wet::{nvf_gear_kind, nvf_gear_amounts, nvf_gear_apply, NvfGearUv, NvfGearPlace, NvfGearLit};
+@if(NVF_GEAR_WET && PIPBOY_SCREEN && !PREPASS_PIPELINE) import nvforever::gear_wet::{nvf_gear_screen, nvf_gear_screen_look, NvfGearGlass};
 // Actors wet by the rain (nvforever actor_wet.rs), in the main pass of shapes that can be an
 // actor's (nif_material.rs `ACTOR_WET_DEF`, `actor_wet_applies`; never with the gear's def).
 @if(NVF_ACTOR_WET && !NVF_GEAR_WET && !PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_tag;
@@ -1114,6 +1115,12 @@ fn nif_fragment(
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_uv = (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy;
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dx = dpdx(screen_uv);
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dy = dpdy(screen_uv);
+    // NVF_GEAR_WET: the screen glass's frame for its drops and beads (nvforever gear_wet.wesl
+    // `nvf_gear_screen`), taken here in uniform control flow and only while the globals give the
+    // glass water (a uniform test, as `gear_skinned_uv` above). Dry, or the Droplets on the
+    // Pip-Boy screen row off: no derivative more is taken and the zero frame is never read.
+    @if(NVF_GEAR_WET && PIPBOY_SCREEN && VERTEX_UVS_A && !PREPASS_PIPELINE) var screen_glass_uv = NvfGearUv(vec2(0.0), vec3(0.0), vec3(0.0), vec2(0.0), vec2(0.0));
+    @if(NVF_GEAR_WET && PIPBOY_SCREEN && VERTEX_UVS_A && !PREPASS_PIPELINE) if globals.nvf_gear_screen.x + globals.nvf_gear_screen.y > 0.0 { screen_glass_uv = NvfGearUv(screen_uv, dpdx(in.world_position.xyz), dpdy(in.world_position.xyz), screen_dx, screen_dy); }
     // Holes (nif_material.rs "Holes"): 1 in the edge band, 0 elsewhere.
     var holes_band = 0.0;
     @if(VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
@@ -1466,7 +1473,23 @@ fn nif_fragment(
         let standard = standard_material(in.instance_index);
         var factor = standard.base_color.rgb;
         @if(PIPBOY_SCREEN && VERTEX_UVS_A && VERTEX_COLORS) factor *= vin.color.rgb;
-        let picture = pipboy_picture(in.instance_index, screen_uv, screen_dx, screen_dy, surface.pipboy_a, surface.pipboy_b, in.position.xy);
+        // NVF_GEAR_WET (nvforever gear_wet.rs `screen_glass`, gear_wet.wesl `nvf_gear_screen`):
+        // drops and beads on the screen's glass. The screen is unlit, so they show by bending
+        // where the picture is read (the one read below, moved, never a second one), a darker
+        // rim and a glint; the red ceiling and the grade's mark below stay as they are. The
+        // first test reads only the globals: dry, or the row off, the picture is read at
+        // `screen_uv` and left as it is. The bent place is held inside the canvas
+        // (`pipboy_picture`'s own `canvas`), never moving a place that was outside it.
+        var screen_at = screen_uv;
+        @if(NVF_GEAR_WET && !PREPASS_PIPELINE) var screen_glass = NvfGearGlass(vec2(0.0), 0.0, 0.0, 0.0);
+        @if(NVF_GEAR_WET && !PREPASS_PIPELINE) if globals.nvf_gear_screen.x + globals.nvf_gear_screen.y > 0.0 {
+            let glass_canvas = vec2(select(1.0, surface.pipboy_b.z, surface.pipboy_b.z > 0.0), select(1.0, surface.pipboy_a.w, surface.pipboy_a.w > 0.0));
+            let glass_texels = vec2<f32>(max(base_color_size(in.instance_index), vec2(1u)));
+            screen_glass = nvf_gear_screen(screen_glass_uv, glass_canvas, glass_texels, globals.nvf_gear_screen.xy, globals.nvf_gear_clock);
+            screen_at = clamp(screen_uv + screen_glass.bend, min(screen_uv, vec2(0.0)), max(screen_uv, glass_canvas));
+        }
+        var picture = pipboy_picture(in.instance_index, screen_at, screen_dx, screen_dy, surface.pipboy_a, surface.pipboy_b, in.position.xy);
+        @if(NVF_GEAR_WET && !PREPASS_PIPELINE) if screen_glass.water > 0.0 { picture = nvf_gear_screen_look(picture, screen_glass); }
         pbr_input.material.base_color = vec4(factor * picture, pbr_input.material.base_color.a);
     }
     @if(REFRACT) var tilt = (view.view_from_world * vec4(pbr_input.N, 0.0)).xy;

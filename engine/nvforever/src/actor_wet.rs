@@ -1,4 +1,5 @@
-//! Actors wet by the rain (`graphics.rs` switches `advanced-weather` and `actor-droplets`;
+//! Actors wet by the rain (`graphics.rs` switches `advanced-weather` and `actor-droplets`, and
+//! the Advanced weather row `actor-streams`;
 //! docs/design/weather-wind.md): the third-person player's body, NPCs, companions and creatures
 //! take a water film and drops, each actor by its own wetness and each shape by its kind of
 //! surface, and dry again. An engineering choice of NVForever's own, not a fact about the original
@@ -18,6 +19,17 @@
 //! their shares of the drops (cloth few, metal most, hair none). With the row off, and on a shape
 //! with no tangents, the static beads as before. Lifting the shared world-space look onto actors
 //! is a step the talk takes only for weapons and vehicles [design: an NVForever adaptation].
+//!
+//! Before the Water streams on characters row (weather_options.rs `Choice::ActorStreams`) those
+//! running beads were fed the kind's share of the actor's drops, and a run's column only joins
+//! once its amount passes 0.4 to 0.75 (gear_wet.wesl `NVF_GEAR_RUN_FROM`, `_SPREAD`): cloth (0.2),
+//! unnamed shapes (0.3) and hide (0.4) never got there, skin and leather with a few columns in
+//! heavy rain, so only metal showed streams. With the row on (the default) the runs are fed the
+//! actor's own drops whatever it wears, and the kind gives them a width and a strength instead
+//! (actor_wet.wesl `nvf_actor_stream`): thin, faint streams on cloth and hide, fuller ones on
+//! skin, leather and metal, still none in hair; shapes without tangents and the Droplets row off
+//! keep the static beads, which have no runs. With the row off the shader's numbers are those of
+//! before it, to the bit [design: NVForever's own].
 //!
 //! - **Who is tracked** ([`ActorWet::select`]): every [`SELECT_SECS`] the actors (an
 //!   [`ActorRig`] root: NPCs, companions, creatures) and the player's third-person body are ranked
@@ -75,7 +87,11 @@
 //!   largest film or drops of any slot (the shaders' first test, `> 0`), plus [`DROPLETS_MARK`]
 //!   while the row is on and something is wet ([`carry`]; read back by [`carried`] and by
 //!   actor_wet.wesl `nvf_actor_droplets`, from [`DROPLETS_FROM`]). An amount is 0..1, so the
-//!   mark never hides it: the first test still passes exactly when some actor is wet. The living
+//!   mark never hides it: the first test still passes exactly when some actor is wet. The Water
+//!   streams row adds [`STREAMS_MARK`] on top, only together with the droplets' mark
+//!   ([`carry_rows`]; actor_wet.wesl `nvf_actor_streams`): `info.x` is then 4 to 5, which the
+//!   droplets' reader (from 1.5) and the first test read as before. Nothing else reads `info.x`
+//!   (the props read y, z and w). The living
 //!   drops run on `info.w`, the props' drops' clock (prop_wet.rs `publish`, written in `Last`
 //!   after this module); while the props are off (`NVF_PROP_WET=0`) they leave `w` as this module
 //!   writes it: a clock of the actors' own ([`clock_step`], the props' pace and wrap, driven by
@@ -112,7 +128,8 @@
 //! read and a compare; on a wet actor's pixels a few dozen ALU operations and, where it holds
 //! drops, two small integer hashes for the static beads (the row off, or no tangents), or with
 //! the row on six (two a drop layer, two for the runs) and some fifty more ALU operations; no
-//! texture reads, no derivatives.
+//! texture reads, no derivatives. The streams row adds one compare and a per-kind choice of three
+//! numbers on those pixels, no hash; off, one compare and two products by 1.
 
 use crate::fly::FlyCam;
 use crate::gear_wet::{clear_part, parse_aid, solid, Aid, GearPart, Store, Weather};
@@ -190,6 +207,13 @@ pub const DROPLETS_MARK: f32 = 2.0;
 /// actor_wet.wesl `NVF_ACTOR_DROPLETS_FROM`).
 #[cfg(test)]
 pub const DROPLETS_FROM: f32 = 1.5;
+/// Added to the globals' `info.x` on top of [`DROPLETS_MARK`] while the Water streams on
+/// characters row is on too (actor_wet.wesl `NVF_ACTOR_STREAMS_MARK`; [`carry_rows`]).
+pub const STREAMS_MARK: f32 = 2.0;
+/// `info.x` from this on carries both marks (between the droplets' most, 3, and both marks'
+/// least, 4; actor_wet.wesl `NVF_ACTOR_STREAMS_FROM`).
+#[cfg(test)]
+pub const STREAMS_FROM: f32 = 3.5;
 
 /// The settings page's Droplets on characters (graphics.rs `actor_droplets`): on by default.
 static DROPLETS: AtomicBool = AtomicBool::new(true);
@@ -225,6 +249,33 @@ pub fn carried(x: f32) -> (f32, bool) {
         (x - DROPLETS_MARK, true)
     } else {
         (x, false)
+    }
+}
+
+/// The globals' `info.x` for the largest amount `most` and both rows: [`carry`]'s value for the
+/// Droplets on characters row `droplets`, plus [`STREAMS_MARK`] when the Water streams on
+/// characters row `streams` is on as well. The streams are runs, and runs are the living drops'
+/// (a shape drawing the static beads has none), so their mark rides only with the droplets':
+/// with `streams` off, or `droplets` off, or all dry, the value is [`carry`]'s to the bit, and
+/// every reader of before the row reads what it read.
+pub fn carry_rows(most: f32, droplets: bool, streams: bool) -> f32 {
+    let x = carry(most, droplets);
+    if streams && droplets && x > 0.0 {
+        x + STREAMS_MARK
+    } else {
+        x
+    }
+}
+
+/// [`carry_rows`] read back as actor_wet.wesl reads it (`nvf_actor_droplets`,
+/// `nvf_actor_streams`): the largest amount, the droplets row, the streams row.
+#[cfg(test)]
+pub fn carried_rows(x: f32) -> (f32, bool, bool) {
+    if x >= STREAMS_FROM {
+        (x - DROPLETS_MARK - STREAMS_MARK, true, true)
+    } else {
+        let (most, droplets) = carried(x);
+        (most, droplets, false)
     }
 }
 
@@ -272,6 +323,19 @@ pub mod wesl {
     pub const LIVE_LARGE: f32 = 0.5;
     pub const LIVE_WRAP: f32 = 256.0;
     pub const RUN_SCALE: f32 = 1.5;
+    /// The Water streams on characters row: each kind's runs' width and show (`nvf_actor_stream`).
+    pub const STREAM_WIDTH_NEUTRAL: f32 = 0.8;
+    pub const STREAM_WIDTH_CLOTH: f32 = 0.6;
+    pub const STREAM_WIDTH_LEATHER: f32 = 1.0;
+    pub const STREAM_WIDTH_SKIN: f32 = 0.9;
+    pub const STREAM_WIDTH_METAL: f32 = 1.0;
+    pub const STREAM_WIDTH_HIDE: f32 = 0.7;
+    pub const STREAM_SHOW_NEUTRAL: f32 = 0.6;
+    pub const STREAM_SHOW_CLOTH: f32 = 0.4;
+    pub const STREAM_SHOW_LEATHER: f32 = 0.9;
+    pub const STREAM_SHOW_SKIN: f32 = 0.85;
+    pub const STREAM_SHOW_METAL: f32 = 1.0;
+    pub const STREAM_SHOW_HIDE: f32 = 0.5;
 }
 
 /// How an actor's shape is wet (actor_wet.wesl `NVF_ACTOR_NEUTRAL` .. `NVF_ACTOR_HIDE`).
@@ -887,7 +951,7 @@ fn track(
         Some(Weather { rain, sheltered: covered, submerged: swims(s) })
     });
     // The actors' own clock, the props' stand-in while they are off (module notes, "The row and
-    // the clock"); the row's mark in `info.x`.
+    // the clock"); the rows' marks in `info.x`.
     let wettest_drops = wet.slots.iter().flatten().map(|s| s.store.drops).fold(0.0f32, f32::max);
     let held_drops = match aid {
         Aid::Held(v) => unit(v),
@@ -895,7 +959,7 @@ fn track(
     };
     track.drops_clock = clock_step(track.drops_clock, intensity, held_drops, time.delta_secs() + skipped);
     let mut next = wet.published(aid);
-    next.info.x = carry(next.info.x, droplets());
+    next.info.x = carry_rows(next.info.x, droplets(), crate::weather_options::on(crate::weather_options::Choice::ActorStreams));
     next.info.w = track.drops_clock as f32;
     out.set_if_neq(next);
     let player = wet.slot_of(PLAYER).and_then(|i| wet.slot(i)).map_or(Store::DRY, |s| s.store);
@@ -937,6 +1001,27 @@ pub fn response(kind: Kind, film: f32, rough: f32, metallic: f32) -> [f32; 4] {
         Kind::Hair => [film, HAIR_DARKEN, rough * HAIR_KEEP, 0.0],
         Kind::Metal => [show(film, FAST_SHOW), 0.0, METAL_ROUGH, DROPS_METAL],
         Kind::Hide => [film, HIDE_DARKEN * p, porous_goal, DROPS_HIDE],
+    }
+}
+
+/// actor_wet.wesl `nvf_actor_apply`'s `run`, what feeds the runs of a surface of `kind` whose
+/// slot holds `drops`: the amount, the width (a share of `RUN_SCALE`) and the show. The Water
+/// streams on characters row off: the kind's share of the drops at full width and show, as
+/// before the row; on: the slot's own drops by the kind's width and show (`nvf_actor_stream`).
+#[cfg(test)]
+pub fn run_feed(kind: Kind, drops: f32, streams: bool) -> [f32; 3] {
+    use wesl::*;
+    if !streams {
+        return [drops * response(kind, 0.0, 0.5, 0.0)[3], 1.0, 1.0];
+    }
+    match kind {
+        Kind::Neutral => [drops, STREAM_WIDTH_NEUTRAL, STREAM_SHOW_NEUTRAL],
+        Kind::Cloth => [drops, STREAM_WIDTH_CLOTH, STREAM_SHOW_CLOTH],
+        Kind::Leather => [drops, STREAM_WIDTH_LEATHER, STREAM_SHOW_LEATHER],
+        Kind::Skin => [drops, STREAM_WIDTH_SKIN, STREAM_SHOW_SKIN],
+        Kind::Hair => [0.0, 1.0, 0.0],
+        Kind::Metal => [drops, STREAM_WIDTH_METAL, STREAM_SHOW_METAL],
+        Kind::Hide => [drops, STREAM_WIDTH_HIDE, STREAM_SHOW_HIDE],
     }
 }
 
@@ -1538,6 +1623,59 @@ mod tests {
         assert_eq!(carry(ActorWet::default().published(Aid::None).info.x, true), 0.0, "all dry: 0, the shaders skip it");
     }
 
+    /// The Water streams on characters row: a second mark on `info.x`, carried only with the
+    /// droplets' and only while some actor is wet. It reads back, the droplets' decoding and the
+    /// shaders' first test stay what they were, and with the row off the value is `carry`'s to the
+    /// bit.
+    #[test]
+    fn the_streams_row_rides_info_x_with_the_droplets_mark() {
+        for most in [0.0f32, 1.0e-4, 0.25, 0.6, 1.0] {
+            for droplets in [false, true] {
+                assert_eq!(carry_rows(most, droplets, false).to_bits(), carry(most, droplets).to_bits(), "{most} {droplets}: the row off is today's value");
+                for streams in [false, true] {
+                    let x = carry_rows(most, droplets, streams);
+                    let (back, drops_row, streams_row) = carried_rows(x);
+                    assert!((back - most).abs() < 1.0e-6, "{most} {droplets} {streams}: {back}");
+                    assert_eq!(x > 0.0, most > 0.0, "the first test: wet exactly when some actor is");
+                    assert_eq!(drops_row, droplets && most > 0.0, "{most} {droplets} {streams}");
+                    assert_eq!(streams_row, streams && droplets && most > 0.0, "{most} {droplets} {streams}");
+                    // The shader's decodings (`nvf_actor_droplets`, `nvf_actor_streams`).
+                    assert_eq!(x >= DROPLETS_FROM, drops_row);
+                    assert_eq!(x >= STREAMS_FROM, streams_row);
+                    assert_eq!(carried(x).1, drops_row, "the droplets' reader of before the row still reads its row");
+                }
+            }
+        }
+        assert_eq!(carry_rows(f32::NAN, true, true), 0.0);
+        assert_eq!(carry_rows(0.5, false, true), 0.5, "no living drops: no runs, so no mark");
+        assert_eq!(carry_rows(3.0, true, true), 1.0 + DROPLETS_MARK + STREAMS_MARK, "an amount is 0..1");
+        const { assert!(STREAMS_FROM > 1.0 + DROPLETS_MARK && STREAMS_FROM < DROPLETS_MARK + STREAMS_MARK) };
+        // What feeds the runs. Off: the kind's share, so in drops of 0.9 only metal, leather and
+        // skin pass the runs' start (gear_wet.wesl RUN_FROM, 0.4; its last columns join at 0.75,
+        // which skin's 0.54 and leather's 0.63 never reach). On: the slot's own drops on every
+        // kind but hair, thinner and fainter on cloth and hide than on leather, skin and metal.
+        let start = crate::gear_wet::runs::RUN_FROM;
+        for kind in KINDS {
+            let off = run_feed(kind, 0.9, false);
+            assert_eq!(off, [0.9 * response(kind, 1.0, 0.5, 0.0)[3], 1.0, 1.0], "{kind:?}: off, the share at full width and show");
+            assert_eq!(off[0] > start, matches!(kind, Kind::Metal | Kind::Leather | Kind::Skin), "{kind:?}: {off:?}");
+            let on = run_feed(kind, 0.9, true);
+            if kind == Kind::Hair {
+                assert_eq!((on[0], on[2]), (0.0, 0.0), "none in hair");
+                continue;
+            }
+            assert_eq!(on[0], 0.9, "{kind:?}: the slot's own water");
+            assert!(on[1] > 0.0 && on[1] <= 1.0 && on[2] > 0.0 && on[2] <= 1.0, "{kind:?}: {on:?}");
+        }
+        for soaks in [Kind::Cloth, Kind::Hide] {
+            for sheds in [Kind::Leather, Kind::Skin, Kind::Metal] {
+                let (a, b) = (run_feed(soaks, 1.0, true), run_feed(sheds, 1.0, true));
+                assert!(a[1] < b[1] && a[2] < b[2], "{soaks:?} {a:?} against {sheds:?} {b:?}");
+            }
+        }
+        assert_eq!(run_feed(Kind::Metal, 0.7, true), [0.7, 1.0, 1.0], "metal: what it showed before");
+    }
+
     /// The actors' own clock: still with no drops, the props' pace in full rain, at most
     /// CLOCK_IDLE of it once the rain stops, always within the wrap.
     #[test]
@@ -1646,7 +1784,35 @@ mod tests {
         // static beads kept for the row off and for no tangents.
         assert!(source.contains("return info.x >= NVF_ACTOR_DROPLETS_FROM;"));
         assert!(source.contains("if nvf_actor_droplets(info) && t_len > 1.0e-6 {"));
-        assert!(source.contains("return nvf_actor_live(wet, lit, place, drops, info.w, up, t / t_len);"));
+        assert!(source.contains("return nvf_actor_live(wet, lit, place, drops, run, info.w, up, t / t_len);"));
+        // The Water streams on characters row: its mark read from info.x; off, the runs are fed
+        // the kind's share at full width and show (products by 1: the maths of before the row);
+        // on, the slot's own drops, glowing texels left out, by the kind's width and show.
+        f("STREAMS_MARK", super::STREAMS_MARK);
+        f("STREAMS_FROM", super::STREAMS_FROM);
+        for (name, value) in [
+            ("STREAM_WIDTH_NEUTRAL", STREAM_WIDTH_NEUTRAL),
+            ("STREAM_WIDTH_CLOTH", STREAM_WIDTH_CLOTH),
+            ("STREAM_WIDTH_LEATHER", STREAM_WIDTH_LEATHER),
+            ("STREAM_WIDTH_SKIN", STREAM_WIDTH_SKIN),
+            ("STREAM_WIDTH_METAL", STREAM_WIDTH_METAL),
+            ("STREAM_WIDTH_HIDE", STREAM_WIDTH_HIDE),
+            ("STREAM_SHOW_NEUTRAL", STREAM_SHOW_NEUTRAL),
+            ("STREAM_SHOW_CLOTH", STREAM_SHOW_CLOTH),
+            ("STREAM_SHOW_LEATHER", STREAM_SHOW_LEATHER),
+            ("STREAM_SHOW_SKIN", STREAM_SHOW_SKIN),
+            ("STREAM_SHOW_METAL", STREAM_SHOW_METAL),
+            ("STREAM_SHOW_HIDE", STREAM_SHOW_HIDE),
+        ] {
+            f(name, value);
+        }
+        assert!(source.contains("return info.x >= NVF_ACTOR_STREAMS_FROM;"));
+        assert!(source.contains("var run = vec3<f32>(drops, 1.0, 1.0);"), "the row off: the kind's share, whole");
+        assert!(source.contains("if nvf_actor_streams(info) {\n            run = nvf_actor_stream(kind, amounts.y * keep);") || source.contains("if nvf_actor_streams(info) {\r\n            run = nvf_actor_stream(kind, amounts.y * keep);"), "the row on: the slot's own drops");
+        assert!(source.contains("let rs = NVF_ACTOR_RUN_SCALE * run.y;"));
+        assert!(source.contains("let s = nvf_gear_runs(q / rs, fall, run.x, clock, place.footprint / rs) * vec4<f32>(run.z, run.z, run.z, 1.0);"));
+        assert!(source.contains("let drops = amounts.y * keep * r.w;"), "the resting drops keep the kind's share");
+        assert!(source.contains("r = vec3<f32>(0.0, 1.0, 0.0);"), "no runs in hair");
         assert!(source.contains("let b = nvf_actor_beads(place.uv.xy, drops, place.footprint);"));
         assert!(source.contains("let fall = vec2<f32>(-tu.y, -tv.y);"));
         assert!(source.contains("import nvforever::gear_wet::nvf_gear_runs;"), "the runs are the gear's; no prop_wet import (its binding 63)");

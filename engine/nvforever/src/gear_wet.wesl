@@ -5,7 +5,9 @@
 // colour, roughness and normal the lighting takes [design; the split into a film, drops on top and
 // streaks on the sides, drops that come and go on clocks of their own, and gravity choosing which
 // way the water runs follow Weick and Zhou, "Simulating Tropical Weather in Far Cry 6", GDC 2022,
-// slides 44 and 48-50; no code or numbers taken].
+// slides 44 and 48-50; no code or numbers taken]. The Pip-Boy's screen, drawn unlit, takes the
+// same drops and beads on its glass another way (`nvf_gear_screen`, under PIPBOY_SCREEN there):
+// they bend the look at the picture under them [design].
 //
 // No bindings: the caller hands in what it has. Places are Bevy world (y up), lengths world units.
 // The patterns are laid on the gear itself (its model's axes, or a skinned part's texture
@@ -96,6 +98,25 @@ const NVF_GEAR_VIEW_WATER: u32 = 3u;
 // from GLOW_FROM [design].
 const NVF_GEAR_GLOW_FROM: f32 = 0.02;
 const NVF_GEAR_GLOW_TO: f32 = 0.15;
+// The Pip-Boy's screen glass (`nvf_gear_screen`; the Droplets on the Pip-Boy screen row,
+// gear_wet.rs `screen_glass`) [design, NVForever's own]. The picture's canvas is taken GLASS_SPAN
+// pattern units wide [hypothesis: a screen about 8 to 9 cm wide at 70 units a metre], its texels
+// square on the glass. A drop bends the look at the picture toward its own middle by at most
+// GLASS_BEND of its cell (no more than DROP_SMALL, a drop's least radius, so the picture under a
+// drop is magnified and never turned over), a run's bead by at most RUN_RADIUS; the whole bend is
+// held to GLASS_BEND_MAX units. A drop's rim takes GLASS_RIM_DARK of the picture's light, and a
+// glint GLASS_GLINT bright (linear) sits GLASS_GLINT_AT of the way out on its upper side,
+// fading from GLASS_GLINT_FROM to GLASS_GLINT_TO (squared shares of the radius). The runs' amount
+// 0..1 is laid over RUN_FROM..1 of `nvf_gear_runs`' own, so the first column joins as it leaves 0.
+const NVF_GEAR_GLASS_SPAN: f32 = 6.0;
+const NVF_GEAR_GLASS_BEND: f32 = 0.1;
+const NVF_GEAR_GLASS_BEND_MAX: f32 = 0.08;
+const NVF_GEAR_GLASS_RIM_DARK: f32 = 0.35;
+const NVF_GEAR_GLASS_GLINT: f32 = 0.12;
+const NVF_GEAR_GLASS_GLINT_AT: f32 = 0.45;
+const NVF_GEAR_GLASS_GLINT_FROM: f32 = 0.02;
+const NVF_GEAR_GLASS_GLINT_TO: f32 = 0.07;
+const NVF_GEAR_GLASS_SEED: u32 = 21u;
 
 // A skinned part's texture coordinates and their change across a view pixel (taken by the caller
 // in uniform control flow).
@@ -140,6 +161,17 @@ struct NvfGearFrame {
     t1: vec3<f32>,
     t2: vec3<f32>,
     ok: f32,
+}
+
+// The water on the Pip-Boy's screen glass at a fragment (`nvf_gear_screen`): `bend` what to add
+// to the picture's texture coordinates (the look through the water, bent toward its middle),
+// `water` how much stands there 0..1, `rim` its dark edge and `glint` its bright spot, 0..1 each.
+// All 0 outside water.
+struct NvfGearGlass {
+    bend: vec2<f32>,
+    water: f32,
+    rim: f32,
+    glint: f32,
 }
 
 // The kind of gear a mesh tag marks, 0 for none.
@@ -398,4 +430,74 @@ fn nvf_gear_apply(kind: u32, amounts: vec2<f32>, clocks: vec4<f32>, lit: NvfGear
         wet.n = lit.n;
     }
     return wet;
+}
+
+// The water on the Pip-Boy's screen glass (the Droplets on the Pip-Boy screen row; globals.wesl
+// `nvf_gear_screen`, gear_wet.rs `screen_glass`): drops and running beads laid on the picture's
+// own texture coordinates `t` (taken by the caller in uniform control flow, with their change
+// and the world place's across a view pixel), by the gear's own drop and run patterns. `canvas`:
+// the picture's share of its texture (nif_material.wesl `pipboy_picture`), `texels` the
+// texture's size; `amounts`: x the drops, y the runs, 0..1 each; `clocks`: globals.wesl
+// nvf_gear_clock (x the drops', y the runs'). The screen is drawn unlit, so the water cannot
+// show by the lighting as it does on the casing: instead the look at the picture is bent through
+// each drop as through a lens (its normal's lean times its thickness, a dome: nothing at the
+// middle, most part-way out, nothing at the rim, so the picture does not tear), its rim is
+// darker and a glint sits on its upper side (`nvf_gear_screen_look`). Gravity, through the
+// texture frame, says which way the beads run and where the upper side is; drops cling to the
+// glass whichever way it is turned [design: an NVForever approximation, believable over exact;
+// no texture read here, no loop].
+fn nvf_gear_screen(t: NvfGearUv, canvas: vec2<f32>, texels: vec2<f32>, amounts: vec2<f32>, clocks: vec4<f32>) -> NvfGearGlass {
+    let dry = NvfGearGlass(vec2<f32>(0.0), 0.0, 0.0, 0.0);
+    let drops = clamp(amounts.x, 0.0, 1.0);
+    let runs = clamp(amounts.y, 0.0, 1.0);
+    if !(drops + runs > 0.0) {
+        return dry;
+    }
+    // Pattern units a unit of each texture coordinate: the canvas GLASS_SPAN wide, texels square.
+    let per_uv = max(texels, vec2<f32>(1.0)) * (NVF_GEAR_GLASS_SPAN / max(canvas.x * texels.x, 1.0));
+    let q = t.uv * per_uv;
+    let footprint = max(length(t.duv_dx * per_uv), length(t.duv_dy * per_uv));
+    let frame = nvf_gear_uv_frame(t);
+    let down = vec2<f32>(-frame.t1.y, -frame.t2.y) * frame.ok;
+    let a = nvf_gear_drops(q, NVF_GEAR_DROP_CELL, NVF_GEAR_GLASS_SEED, drops, clocks.x, footprint);
+    let b = nvf_gear_drops(q + vec2<f32>(0.37, 0.61), NVF_GEAR_DROP_CELL_FINE, NVF_GEAR_GLASS_SEED + 1u, drops, clocks.x, footprint);
+    let run_amount = select(0.0, mix(NVF_GEAR_RUN_FROM, 1.0, runs), runs > 0.0);
+    let s = nvf_gear_runs(q, down, run_amount, clocks.y, footprint);
+    let water = clamp(max(max(a.z, b.z), s.z), 0.0, 1.0);
+    if !(water > 0.0) {
+        return dry;
+    }
+    // The lens: each piece's lean (outward from its middle, 0 at its faded rim) times its dome.
+    let lens_a = a.xy * ((1.0 - a.w * a.w) * NVF_GEAR_DROP_CELL * NVF_GEAR_GLASS_BEND / NVF_GEAR_DROP_TILT);
+    let lens_b = b.xy * ((1.0 - b.w * b.w) * NVF_GEAR_DROP_CELL_FINE * NVF_GEAR_GLASS_BEND / NVF_GEAR_DROP_TILT);
+    let lens_s = s.xy * ((1.0 - s.w * s.w) * NVF_GEAR_RUN_RADIUS / NVF_GEAR_RUN_TILT);
+    let lens = clamp(lens_a + lens_b + lens_s, vec2<f32>(-NVF_GEAR_GLASS_BEND_MAX), vec2<f32>(NVF_GEAR_GLASS_BEND_MAX));
+    // The water that stands most here: where in it the fragment is (its middle 0, its rim 1).
+    var out_at = s.xy / max(NVF_GEAR_RUN_TILT * s.z, 1.0e-4);
+    var out_r = s.w;
+    var most = s.z;
+    if a.z > most {
+        out_at = a.xy / max(NVF_GEAR_DROP_TILT * a.z, 1.0e-4);
+        out_r = a.w;
+        most = a.z;
+    }
+    if b.z > most {
+        out_at = b.xy / max(NVF_GEAR_DROP_TILT * b.z, 1.0e-4);
+        out_r = b.w;
+    }
+    // The upper side: against the fall; the picture's own top (its v grows downward) counts a
+    // little, so glass lying flat still has one.
+    let sky = vec2<f32>(0.0, -0.3) - down;
+    let sky_len = length(sky);
+    let toward = select(vec2<f32>(0.0, -1.0), sky / max(sky_len, 1.0e-4), sky_len > 1.0e-4);
+    let from_glint = out_at - toward * NVF_GEAR_GLASS_GLINT_AT;
+    let rim = water * smoothstep(0.55, 0.9, out_r);
+    let glint = water * (1.0 - smoothstep(NVF_GEAR_GLASS_GLINT_FROM, NVF_GEAR_GLASS_GLINT_TO, dot(from_glint, from_glint)));
+    return NvfGearGlass(-lens / per_uv, water, rim, glint);
+}
+
+// The screen's picture `picture` (linear, as `pipboy_picture` made it at the bent coordinates)
+// with the water's own look on it: the rim darker, the glint added. Unchanged where no water is.
+fn nvf_gear_screen_look(picture: vec3<f32>, glass: NvfGearGlass) -> vec3<f32> {
+    return picture * (1.0 - NVF_GEAR_GLASS_RIM_DARK * glass.rim) + vec3<f32>(NVF_GEAR_GLASS_GLINT * glass.glint);
 }

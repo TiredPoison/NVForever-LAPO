@@ -27,7 +27,13 @@
 // (gear_wet.wesl `nvf_gear_runs`, scaled RUN_SCALE times), on the props' clock
 // (`nvf_actor_info.w`) [design; the two out-of-phase layers and the runs by gravity after Weick
 // and Zhou, slides 48-50 / guide sections 15-17, which give them to weapons and vehicles; on
-// actors an NVForever adaptation; no code or numbers taken]. The drop layers are actor-local
+// actors an NVForever adaptation; no code or numbers taken]. Those runs took the kind's share of
+// the drops (cloth 0.2, skin 0.6), which on most outfits never passes the runs' start, so only
+// metal and leather showed them. With the Water streams on characters row on (a second mark on
+// `nvf_actor_info.x`, actor_wet.rs `carry_rows`) the runs are fed the slot's own drops and each
+// kind gives them a width and a strength instead (`nvf_actor_stream`): streams on every outfit,
+// thin and faint on cloth and hide, none in hair; the row off, the runs as before to the bit
+// [design, NVForever's own]. The drop layers are actor-local
 // copies of the props' function, sized for a body, not an import: prop_wet.wesl declares the
 // cover grid's view binding (63) and imports rain_cover, and this module stays free of bindings
 // whether or not the composer drops what is not used. gear_wet.wesl has no bindings, so its runs
@@ -100,6 +106,29 @@ const NVF_ACTOR_PX_TO: f32 = 2.0;
 // carries the mark.
 const NVF_ACTOR_DROPLETS_MARK: f32 = 2.0;
 const NVF_ACTOR_DROPLETS_FROM: f32 = 1.5;
+// The Water streams on characters row (actor_wet.rs STREAMS_MARK, STREAMS_FROM; weather_options.rs
+// `Choice::ActorStreams`): STREAMS_MARK more on info.x while that row is on too (it is carried
+// only with the droplets' mark, so info.x is then 4..5); from STREAMS_FROM on it carries both.
+const NVF_ACTOR_STREAMS_MARK: f32 = 2.0;
+const NVF_ACTOR_STREAMS_FROM: f32 = 3.5;
+// With that row on the runs are fed the slot's own drops, not the kind's share of them, so water
+// collects into streams whatever the actor wears; what the kind decides instead is how wide a
+// stream is (a share of RUN_SCALE) and how strongly it shows (a share of its water and lean):
+// cloth and a creature's hide soak most of it up and show thin, faint runs, a surface nothing
+// names a little more, skin, leather and metal shed it whole [design, NVForever's own]. Hair
+// holds no drops (DROPS: 0) and so never reaches the runs.
+const NVF_ACTOR_STREAM_WIDTH_NEUTRAL: f32 = 0.8;
+const NVF_ACTOR_STREAM_WIDTH_CLOTH: f32 = 0.6;
+const NVF_ACTOR_STREAM_WIDTH_LEATHER: f32 = 1.0;
+const NVF_ACTOR_STREAM_WIDTH_SKIN: f32 = 0.9;
+const NVF_ACTOR_STREAM_WIDTH_METAL: f32 = 1.0;
+const NVF_ACTOR_STREAM_WIDTH_HIDE: f32 = 0.7;
+const NVF_ACTOR_STREAM_SHOW_NEUTRAL: f32 = 0.6;
+const NVF_ACTOR_STREAM_SHOW_CLOTH: f32 = 0.4;
+const NVF_ACTOR_STREAM_SHOW_LEATHER: f32 = 0.9;
+const NVF_ACTOR_STREAM_SHOW_SKIN: f32 = 0.85;
+const NVF_ACTOR_STREAM_SHOW_METAL: f32 = 1.0;
+const NVF_ACTOR_STREAM_SHOW_HIDE: f32 = 0.5;
 // Living drops [design, sized for a body: smaller than a car bonnet's (prop_wet.wesl DROP_*)]: one
 // drop at most a LIVE_CELL-unit cell of q (texture coordinates times UV_WORLD), its radius
 // LIVE_SMALL to LIVE_LARGE units, LIVE_SHARE of the cells used, appearing at LIVE_BUD of its size
@@ -247,6 +276,33 @@ fn nvf_actor_droplets(info: vec4<f32>) -> bool {
     return info.x >= NVF_ACTOR_DROPLETS_FROM;
 }
 
+// Whether water collects into streams on every kind of outfit (the Water streams on characters
+// row), from the globals' info.x.
+fn nvf_actor_streams(info: vec4<f32>) -> bool {
+    return info.x >= NVF_ACTOR_STREAMS_FROM;
+}
+
+// What feeds the runs of a surface of `kind` with the streams row on: x the amount (the slot's own
+// drops `water`, before the kind's share), y the runs' width (a share of RUN_SCALE), z how
+// strongly they show (a share of their water and lean). Hair: nothing.
+fn nvf_actor_stream(kind: u32, water: f32) -> vec3<f32> {
+    var r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_NEUTRAL, NVF_ACTOR_STREAM_SHOW_NEUTRAL);
+    if kind == NVF_ACTOR_CLOTH {
+        r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_CLOTH, NVF_ACTOR_STREAM_SHOW_CLOTH);
+    } else if kind == NVF_ACTOR_LEATHER {
+        r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_LEATHER, NVF_ACTOR_STREAM_SHOW_LEATHER);
+    } else if kind == NVF_ACTOR_SKIN {
+        r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_SKIN, NVF_ACTOR_STREAM_SHOW_SKIN);
+    } else if kind == NVF_ACTOR_HAIR {
+        r = vec3<f32>(0.0, 1.0, 0.0);
+    } else if kind == NVF_ACTOR_METAL {
+        r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_METAL, NVF_ACTOR_STREAM_SHOW_METAL);
+    } else if kind == NVF_ACTOR_HIDE {
+        r = vec3<f32>(water, NVF_ACTOR_STREAM_WIDTH_HIDE, NVF_ACTOR_STREAM_SHOW_HIDE);
+    }
+    return r;
+}
+
 // One layer of living drops at `q` (texture coordinates times UV_WORLD: about world units on the
 // body), `down` the world's fall in q's axes (its length the face's steepness): xy the normal's
 // lean in q's axes, z the water. Each cell may hold one drop a life: it appears small, grows,
@@ -286,8 +342,10 @@ fn nvf_actor_drop_layer(q: vec2<f32>, down: vec2<f32>, layer: u32, amount: f32, 
 // The living drops on a wet surface `wet` (the film laid): `drops` the kind's share of the slot's
 // drops, `clock` the drops' clock, `up` the face's normal's world y, `tu` the unit tangent (along
 // u) in the plane of the normal `lit.n`. Two drop layers and the runs, smoothing the surface where
-// water stands and leaning the normal.
-fn nvf_actor_live(wet_in: NvfActorLit, lit: NvfActorLit, place: NvfActorPlace, drops: f32, clock: f32, up: f32, tu: vec3<f32>) -> NvfActorLit {
+// water stands and leaning the normal. `run`: what feeds the runs: x their amount, y their width
+// (a share of RUN_SCALE), z how strongly they show. With the streams row off it is
+// (`drops`, 1, 1), and the runs are to the bit what they were before the row (a product by 1).
+fn nvf_actor_live(wet_in: NvfActorLit, lit: NvfActorLit, place: NvfActorPlace, drops: f32, run: vec3<f32>, clock: f32, up: f32, tu: vec3<f32>) -> NvfActorLit {
     var wet = wet_in;
     let tv = cross(lit.n, tu) * select(-1.0, 1.0, place.tangent.w >= 0.0);
     let q = place.uv.xy * NVF_ACTOR_UV_WORLD;
@@ -299,8 +357,8 @@ fn nvf_actor_live(wet_in: NvfActorLit, lit: NvfActorLit, place: NvfActorPlace, d
     let sit = max(top, NVF_ACTOR_LIVE_SIDE * side);
     let a = nvf_actor_drop_layer(q, fall, 0u, drops, clock, place.footprint);
     let b = nvf_actor_drop_layer(q, fall, 1u, drops, clock, place.footprint);
-    let rs = NVF_ACTOR_RUN_SCALE;
-    let s = nvf_gear_runs(q / rs, fall, drops, clock, place.footprint / rs);
+    let rs = NVF_ACTOR_RUN_SCALE * run.y;
+    let s = nvf_gear_runs(q / rs, fall, run.x, clock, place.footprint / rs) * vec4<f32>(run.z, run.z, run.z, 1.0);
     let lean = (a.xy + b.xy) * sit + s.xy;
     let water = clamp(max(max(a.z, b.z) * sit, s.z), 0.0, 1.0);
     wet.rough = min(wet.rough, mix(wet.rough, NVF_ACTOR_DROP_ROUGH, water));
@@ -312,7 +370,8 @@ fn nvf_actor_live(wet_in: NvfActorLit, lit: NvfActorLit, place: NvfActorPlace, d
 // An actor's wetness on what the lighting takes: the film by the kind's response (darker if it
 // soaks, glossier if sealed, never rougher), then where the kind holds drops and the mesh has
 // texture coordinates: with the living drops on (`info`, the globals' nvf_actor_info: x the row,
-// w the drops' clock) and tangents, two drop layers and runs (`nvf_actor_live`); otherwise the
+// w the drops' clock) and tangents, two drop layers and runs (`nvf_actor_live`; the runs fed by
+// the kind's share of the drops, or with the streams row on by the slot's own); otherwise the
 // static beads, smoothing the surface where water stands and, with tangents, leaning the normal
 // at their rims. Glowing texels keep their look. No derivatives.
 fn nvf_actor_apply(kind: u32, amounts: vec2<f32>, info: vec4<f32>, lit: NvfActorLit, place: NvfActorPlace) -> NvfActorLit {
@@ -333,7 +392,13 @@ fn nvf_actor_apply(kind: u32, amounts: vec2<f32>, info: vec4<f32>, lit: NvfActor
     let t = place.tangent.xyz - lit.n * dot(lit.n, place.tangent.xyz);
     let t_len = length(t);
     if nvf_actor_droplets(info) && t_len > 1.0e-6 {
-        return nvf_actor_live(wet, lit, place, drops, info.w, up, t / t_len);
+        // The runs: the kind's share of the drops, as the resting drops; with the streams row
+        // on, the slot's own drops (glowing texels still left out), by the kind's width and show.
+        var run = vec3<f32>(drops, 1.0, 1.0);
+        if nvf_actor_streams(info) {
+            run = nvf_actor_stream(kind, amounts.y * keep);
+        }
+        return nvf_actor_live(wet, lit, place, drops, run, info.w, up, t / t_len);
     }
     // Beads sit mostly on what faces up; a few cling to the sides.
     let sit = max(smoothstep(0.0, 0.6, up), 0.3);
